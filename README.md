@@ -1,9 +1,9 @@
 # dsh-queue · 排号叫号
 
-**给 DeepSeek Harness（DSH）会话用的排队取号系统**：在任意对话里说一句「排队 / 挂号」，就取一个号（`A001`、`A002`…），**同一时刻只让一个号运行**；前一个号所在的会话真正结束后，插件自动向下一号所在会话发消息叫号，它才开始干活。支持**九档优先级**（急诊 / 插队 / 挂号 × 特级 / 高级 / 普通）、**停诊 / 恢复出诊 / 改诊 / 重新挂号**、进入挂号系统后**一律开启无人值守自动回答**、异常中断**自动续跑**、上下文太长**自动新建会话接替**、暂挂恢复、即将到号提醒，以及单独的「排号叫号」IM 推送。
+**给 DeepSeek Harness（DSH）会话用的排队取号系统**：在任意对话里说一句「排队 / 挂号」，就取一个号（门诊 `A001`、`A002`…）；说「挂住院号」，取住院号（`B001`、`B002`…）。**门诊 A 线与住院 B 线相互独立**，各有独立号段、独立等待队列与独立坐诊位（默认都为 1），默认各自串行；把坐诊位调成大于 1 可同时运行多个号。前一个号所在会话真正结束后，插件自动向本线下一号所在会话叫号。门诊支持**九档优先级**（急诊 / 插队 / 挂号 × 特级 / 高级 / 普通），住院支持**三档**（住院 × 特级 / 高级 / 普通）；支持**停诊 / 恢复出诊 / 改诊 / 转线 / 出院 / 重新挂号**、进入挂号系统后**一律开启无人值守自动回答**、异常中断**自动续跑**、上下文太长**自动新建会话接替**、暂挂恢复、即将到号提醒，以及单独的「排号叫号」IM 推送。
 
 - **适合谁**：同时在多个 DSH 会话里干活的开发者、写作者、行政人员、老师、学生、研究员、运营、客服、财务、法务、个体户……任何「手上有好几件任务、想让它们排好队一件件自动跑、甚至挂着过夜不用守着」的人。**完全不懂技术也能用**：你只需要像说话一样告诉 AI「排队」「挂个急诊」「停诊」「恢复出诊」即可。
-- **它是什么**：一个 DSH Host 插件（`@duma520/dsh-queue`，当前版本 `0.6.0`）+ **10 个工具**（`queue_*`）+ 一份随仓库提供的技能说明 [`skill/SKILL.md`](skill/SKILL.md)。可选搭配 `@duma520/dsh-busy-workspace` 在侧栏显示号牌、颜色与「排号叫号中」分组面板；可选搭配 `@duma520/dsh-turn-notify` 与 `@duma520/dsh-notify-sender` 把「排号叫号」通知发到手机/IM。
+- **它是什么**：一个 DSH Host 插件（`@duma520/dsh-queue`，当前版本 `0.8.1`）+ **13 个工具**（`queue_*`）+ 一份随仓库提供的技能说明 [`skill/SKILL.md`](skill/SKILL.md)。可选搭配 `@duma520/dsh-busy-workspace` 在侧栏显示号牌、颜色与「排号叫号中」分组面板（门诊/住院两组）；可选搭配 `@duma520/dsh-turn-notify` 与 `@duma520/dsh-notify-sender` 把「排号叫号」通知发到手机/IM。
 - **它不是什么**：不是独立 Agent，也不是纯提示词技巧。它**只负责排队与叫号调度**，不负责替你生成内容、不提高模型能力、不保证无人值守时模型一定做出你心里的那个决定，也不是医疗系统。文中「挂号 / 急诊 / 插队 / 停诊 / 改诊」都是排队的形象化叫法。
 
 ---
@@ -23,14 +23,63 @@
 | 0.5.1 | 2026-12-29 | 修复续跑交接把子智能体/后台任务/定时提醒通知误当成「原任务」；旧票的污染内容在叫号时兜底清空 |
 | 0.5.2 | 2026-12-29 | 修复同档等待顺序乱序：严格按票号升序（取号先后）叫号，不再按入队/结束先后；旧状态自动重排 |
 | 0.6.0 | 2026-12-29 | 新增停诊 `queue_stop`、恢复出诊 `queue_resume`、改诊 `queue_reschedule`；侧栏同步显示停诊横幅、改诊标签与停诊名单 |
+| 0.7.0 | 2026-12-29 | 新增坐诊位 `doctorCount`（默认 1，可设为任意正整数、不设固定上限）：支持多个号真正并行运行；调小不打断正在运行的任务；侧栏支持实时修改与多会话叫号显示 |
+| 0.8.0 | 2026-12-29 | 新增**门诊 A / 住院 B 双线**：独立号段与坐诊位（`doctorCount` / `inpatientDoctorCount`），新增 `queue_inpatient`、`queue_transfer`、`queue_discharge`；住院号支持三档（住特/住高/住普），两线互不阻塞，侧栏分门诊/住院两组显示并支持转线标签；新增双线专项回归 |
+| 0.8.1 | 2026-12-29 | 与超窗续跑插件 `dsh-overflow-resume` 协同：排号中的会话仍由排号处理，非排号的 422 超窗会话交给超窗续跑插件；新增去重桥与回归测试 |
 
-> 本文档随 `0.6.0` 发布，是「从零基础到高级应用」的完整说明书。代码行为没有变化、仅补全文档与开源发布，因此**版本号仍是 0.6.0**（详见迭代记录 2026-12-29-v10）。
+> 本文档随 `0.8.1` 发布，是「从零基础到高级应用」的完整说明书。0.6.0 是补全文档与开源发布（版本号未变）；0.7.0 新增坐诊位并行，0.8.0 新增门诊 A / 住院 B 双线，0.8.1 与超窗续跑插件协同（详见迭代记录）。
+
+---
+
+## 0.8.0 新增：门诊 A 线 / 住院 B 线（先看这一节就够用）
+
+### 一句话
+
+**A 线是门诊（A001…，九档优先级），B 线是住院（B001…，住院·特级/高级/普通三档）；两条线各有各的队、各有各的坐诊位，谁先空出来谁叫谁，互不阻塞。**
+
+### 默认规则（不用配置就按这个来）
+
+- **号段与顺序**：门诊从 `A001` 起、住院从 `B001` 起，各自连续编号；每天 0 点后首次调度时两线各自重置，只换号不换序。
+- **坐诊位**：`doctorCount`（门诊，默认 1）与 `inpatientDoctorCount`（住院，默认 1）相互独立。调大立即在本线补叫；调小不打断正在运行的号。门诊运行号不占住院坐诊位，反之亦然。
+- **住院等级**：只有住院·普通（简称「住普」）、住院·高级（「住高」）、住院·特级（「住特」）三档；住院号不参与急诊/插队类别，不跨线抢占。
+- **住院取号**：`queue_inpatient({ summary, grade? })`；没说等级默认住院·普通；不占门诊坐诊位，不接受 `after_session_id`（B 线只按本线升序排队）。
+- **转线**：`queue_transfer({ to, grade?, priority?, summary?, ticket? })` 把本会话的号转到另一条线，旧号作废、目标线重新取号排队。门诊转住院没说等级默认住院·普通；住院转门诊没特别说明默认按挂号·普通重新取 A 号排队；转门诊若特别指定 `priority: "priority"` 则按插队·普通排队。运行中的号转线会先收尾原线当前回合、抑制自动续跑，再进目标线等待；目标线有空位会自动叫号。同一线路内不能互转（用改诊）。
+- **出院**：`queue_discharge({ ticket? })` **仅住院 B 号可用**。运行中的 B 号记 `outcome=discharged` 并收尾当前回合、释放住院坐诊位；等待/暂挂中的 B 号直接移出队列。门诊号调用返回 `not_inpatient`，不影响门诊线。
+- **改诊 / 重新挂号**：`queue_reschedule` 只能在原线路内改诊，保留线路、类别与等级（住院仅等级）；`queue_reenroll` 对住院号返回 `wrong_line`，跨线请用 `queue_transfer`。
+- **停诊 / 恢复**：`queue_stop` 不打断任何线的运行号，两线等待号（含暂挂）一起进入停诊名单；停诊期间两线都拒绝新号、转线、改诊等。`queue_resume` 一起恢复，停诊名单里的 A 号按原类别/等级、B 号按原住院等级分别从各自线当前最大号 +1 重新发号并自动继续叫号。
+- **抢占**：只有同一线内、档位更高的新号才可能抢占（门诊按九档复合顺序，住院按 住院特级 > 住院高级 > 住院普通）；跨线互不抢占。
+- **并行与叫号**：两线都有运行号时，各自运行数不超过本线坐诊位即可同时存在；每条线的等待位次与预计等待只按本线计算。叫号文案会区分「门诊」「住院」并展示各自坐诊位 `R/L`。
+
+### 工具与配置速查
+
+| 操作 | 怎么说 | 调用 |
+| --- | --- | --- |
+| 挂住院号 | 「挂住院号」「办住院」「住院排队」「挂个住院」 | `queue_inpatient({ summary, grade? })` |
+| 转线 | 「转住院」「转去住院」「转回门诊」「转门诊」 | `queue_transfer({ to: "inpatient" / "outpatient", grade?, priority?, summary?, ticket? })` |
+| 出院 | 「出院」「办出院」「住院号出院」 | `queue_discharge({ ticket? })` |
+| 改住院坐诊位 | 「把住院坐诊位改成 2」 | `queue_config({ inpatient_doctor_count: 2 })` 或直接 `POST /@duma520/dsh-queue/api/config` 传 `{ "inpatientDoctorCount": 2 }` |
+| 看双线状态 | 「看看队列」 | `queue_status()`（分别显示门诊/住院坐诊位、运行、等待、停诊名单） |
+
+配置校验：`doctor_count` 与 `inpatient_doctor_count` 均为 **≥1 的整数**；`0`、负数、小数会被拒绝（`queue_config` 返回拒绝文案，HTTP `POST /config` 返回 400）。配置实时落盘，对所有会话立即生效，无需重启。
+
+### 侧栏显示（配套 busy-workspace `1.8.0-compat.1`）
+
+- 号牌：门诊沿用「挂普 / 急特 / 插高」等 0.5.x–0.7.x 的两字简称或全称；住院 B 号简称为「住普 / 住高 / 住特」，全称为「住院·普通 / 住院·高级 / 住院·特级」。
+- 面板：有住院号时，在门诊列表下方多一个住院子组，标题以「住院：」开头并显示住院坐诊位 `R/L`、号码总数；住院号排在自己的组里，不混进门诊行。转线来的新号带「转线」标签（悬停可见旧号）。
+- 设置：排队联动设置里新增两个独立数字项——「门诊坐诊位（同时运行的 A 号数）」与「住院坐诊位（同时运行的 B 号数）」，分别写队列配置的 `doctorCount` 与 `inpatientDoctorCount`。
+
+### 例子
+
+1. 门诊 2 个长任务已并行跑着，`queue_inpatient({ summary: "整理住院资料" })` → 得到 `B001 住院·普通`，不占门诊 2 个坐诊位，如果 `inpatientDoctorCount=1` 且住院线空闲，它立刻开始运行。
+2. 当前是门诊 `A005`（正在运行），说「转住院」→ `A005` 作废、原回合收尾不自动续跑，住院线取 `B001`；若住院线有空位会马上叫号；若住院线已满则排在 B 线等待。
+3. 当前是住院 `B003`（运行中），说「出院」→ `B003` 标记 `discharged`、释放住院坐诊位，住院线自动叫下一个 B 等待号；门诊运行号完全不受影响。
+4. 门诊 `A009` 运行中，住院 `B004`（住院·特级）等待——`B004` 不会抢 `A009`；同理门诊急诊号也不会抢正在运行的 B 号。
 
 ---
 
 ## 目录
 
-- [版本更新简介（先看这里）](#版本更新简介先看这里)
+- [版本更新简介（先看这里）](#版本更新简介先看这里)`n- [0.8.0 新增：门诊 A / 住院 B 双线](#080-新增门诊-a--住院-b-双线先看这一节就够用)
 - [一、零基础入门：完全不懂技术也能照做](#一零基础入门完全不懂技术也能照做)
   - [1.1 先记住三个比喻](#11-先记住三个比喻)
   - [1.2 它到底能帮你做什么、不能做什么](#12-它到底能帮你做什么不能做什么)
@@ -149,7 +198,7 @@ Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
 任选一种：
 
 - **方式 A（推荐，方便升级）**：`git clone` 或下载解压 GitHub 仓库到 `<插件根目录>\dsh-queue`（或 `~/dsh-plugins/dsh-queue`）；以后升级只替换代码，不动数据。
-- **方式 B**：下载 Release 里的 `dsh-queue-v0.6.0.zip`，解压后的 `dsh-queue-v0.6.0/` 改名为 `dsh-queue` 放到 `<插件根目录>`。
+- **方式 B**：下载 Release 里的 `dsh-queue-v0.8.1.zip`，解压后的 `dsh-queue-v0.8.1/` 改名为 `dsh-queue` 放到 `<插件根目录>`。
 
 目录里应该能看到 `package.json`、`cordis.patch.yml`、`lib/`、`README.md`。
 
@@ -631,6 +680,7 @@ ln -s "<插件根目录>/dsh-queue" ~/.dsh/profiles/<profile>/node_modules/@duma
 | `notify_enabled` | boolean | `notifyEnabled` | 「排号叫号」推送总开关 |
 | `notify_triggers` | object（布尔值） | `notifyTriggers` | 只传要改的触发器，如 `{ "done": true, "near": false }`；可用键：`enqueued/near/called/green/priority/paused/done/error` |
 | `near_threshold` | number | `nearThreshold` | 前面剩几位时提醒「即将到号」（默认 1；`0` 关；范围 0–20） |
+| `doctor_count` | number | `doctorCount` | 坐诊位数量 = 同时运行上限（默认 1；任意正整数，不设固定上限；调小不打断运行中的号） |
 | `preempt_on_green` | boolean | `preemptOnGreen` | 急诊类是否抢占当前更低档位运行号 |
 | `preempt_on_priority` | boolean | `preemptOnPriority` | 插队类/挂号高等级是否抢占当前更低档位运行号 |
 | `freeze_waiting` | boolean | `freezeWaiting` | 是否冻结等待中的会话 |
@@ -645,7 +695,7 @@ ln -s "<插件根目录>/dsh-queue" ~/.dsh/profiles/<profile>/node_modules/@duma
 - **示例**：
 
 ```json
-{ "notify_triggers": { "done": true, "near": false }, "near_threshold": 2 }
+{ "notify_triggers": { "done": true, "near": false }, "near_threshold": 2, "doctor_count": 3 }
 ```
 
 - **停诊/无人值守**：`queue_config` 没有无人值守开关（进入挂号系统一律开启）；也没有停诊开关（停诊用 `queue_stop` / `queue_resume`）。
@@ -687,11 +737,11 @@ ln -s "<插件根目录>/dsh-queue" ~/.dsh/profiles/<profile>/node_modules/@duma
 ## 六、队列规则（16 条）
 
 1. **号牌与重置**：号牌从 `A001` 开始递增，`seq` 持久化，重启不回绕。只使用单一 A 号段（没有 B/C 号段）；“已开始但重启后要继续”的号保留原号，不会被改写成 B 号。运行中但还没挂号的顶层会话会自动占号，新号排在它们后面。**同档内严格按票号升序叫号**：先占/先取的低号排在后来号之前，不按谁先结束入场；暂挂号例外（同档最前，保持恢复顺序）。**过零点重置**：按本机本地日期，每天 0 点后首次调度/取号时自动重排一次：运行中的号恒为 `A001`，其余（占号 → 等待数组）按原顺序连续重排（只换号不换位置）；`seq` 归为在队总数，队空归零；记录在状态文件 `ticketDay`；同一天幂等。
-2. **全局串行**：同一时刻只有一个活动号。不指定 `after_session_id` 排到队尾；指定时把该会话当作前置等待对象：它还在队列里时，新号自然排在它之后且同档内不越过更早取号的号；它不在队列里时，等它完全结束后才轮到你。
+2. **坐诊位并行（默认串行）**：同时运行的活动号数量上限为 `doctorCount`（默认 1，任意正整数、不设固定上限；实际并发不会超过当前排队号数）。`doctorCount=1` 时就是全局串行、同一时刻只有一个活动号；大于 1 时最多同时运行 `doctorCount` 个号，从等待队列按优先级与票号依次补足。调大后立即补叫；调小不打断已经在运行的号，只等运行数自然降到上限以下再补叫。不指定 `after_session_id` 排到队尾；指定时把该会话当作前置等待对象：它还在队列里时，新号自然排在它之后且同档内不越过更早取号的号；它不在队列里时，等它完全结束后才轮到你。
 3. **完成判定**：当前活动号会话真正闲下来才算结束——Agent 不处于 running、控制器 `state.running` 为假、待处理输入队列为空、无待处理审批/提问（`pendingInput` 为空）、goal 不处于 active+armed 自动续轮；并且连续稳定 `settleDelayMs`（默认 1200ms）后才推进。因此「一轮回答结束但还有后续输入/自动轮次」不会被误判为完成。
 4. **自动叫号与失败重试**：轮到下一号时，插件调用 `sessionController.prompt`（`mode: "queue"`）向该会话发送叫号消息（必要时自动 resume 冷会话）。**启动就绪门禁**：DSH 重启后插件可能先于 `sessionController`/`agents` 就绪，此时不取票、不改票、不记 error，仅等待并按 400ms 起倍增、上限 5000ms 的间隔重试；就绪后记录 `runtime ready; resuming queue` 继续。**叫号失败分类**：永久失败（如会话不存在）记 `error`、发 error 通知、跳过；暂时性失败（`prompt` 不可用、未被接受、超时、忙、连接重置等）把票按**原号**回滚到等待队首（保留原 `paused`/`pausedReason`/`continuation` 等状态），不记 error，按 1500/3000/6000/12000/24000/30000ms 退避重试，同一会话最多 6 次；若 prompt 报错但会话实际已在运行则按叫号成功处理。
 5. **等待冻结**：取号成功并登记本轮结束后，插件通过 `agent/pre-step` 拒绝等待会话的后续步骤，防止等待期间提前跑；被叫号后自动放行。`freeze_waiting=false` 可关闭。
-6. **急诊、插队与九档抢占**：`queue_green` 加入急诊类别并按等级排序；`queue_priority` 加入插队类别；`queue_join` 加入挂号类别（也可带等级）。复合档位：急诊特级 > 急诊高级 > 急诊普通 > 插队特级 > 插队高级 > 插队普通 > 挂号特级 > 挂号高级 > 挂号普通。仅当**新号档位比当前运行号高**且对应开关打开时才抢占：`queue_green` 受 `preempt_on_green` 控制，`queue_priority`（以及 `queue_join` 非急诊/高等级）受 `preempt_on_priority` 控制；`cancel` 当前回合并把运行号立即暂挂（`paused`，原因 `green` / `priority` / `grade`），新号运行；新号完成后恢复暂挂号（恢复消息说明原因）。同档或更高档运行号永不被抢占。被抢占号回到自己档位最前；新号不因“已有会话在运行”被挡回等待。若在正在运行的会话里发起绿通，该号也可直接登记为活动号（升级当前运行号）。
+6. **急诊、插队与九档抢占**：`queue_green` 加入急诊类别并按等级排序；`queue_priority` 加入插队类别；`queue_join` 加入挂号类别（也可带等级）。复合档位：急诊特级 > 急诊高级 > 急诊普通 > 插队特级 > 插队高级 > 插队普通 > 挂号特级 > 挂号高级 > 挂号普通。仅当**新号档位比某个正在运行的活动号高**且对应开关打开时才抢占该号：`queue_green` 受 `preempt_on_green` 控制，`queue_priority`（以及 `queue_join` 非急诊/高等级）受 `preempt_on_priority` 控制；`cancel` 该运行号的当前回合并把它立即暂挂（`paused`，原因 `green` / `priority` / `grade`），新号运行；新号完成后恢复暂挂号（恢复消息说明原因）。同档或更高档运行号永不被抢占。被抢占号回到自己档位最前；新号不因“已有会话在运行”被挡回等待。若在正在运行的会话里发起绿通，该号也可直接登记为活动号（升级当前运行号）。有多个坐诊位时，高优先级号只抢占档位比它低的运行号，其他运行中的号不受影响。
 7. **取消**：等待中的号直接移除；当前运行号取消会同时 `cancel` 它的回合；之后立即评估下一号。取消停诊名单里的自己的号也会移除。
 8. **持久化**：队列状态在每次变更后原子写入 `state.json`，重启恢复号牌、队列、当前活动号、暂挂与停诊状态。
 9. **入队即通知**：取号成功、即将到号、叫号、绿通、插队、暂挂/恢复、错误等按配置触发「排号叫号」推送（默认 done 关闭）。
@@ -704,7 +754,7 @@ ln -s "<插件根目录>/dsh-queue" ~/.dsh/profiles/<profile>/node_modules/@duma
     - 不抢占同档或更高档运行号（如插队·高级不抢占急诊·普通，也不抢占插队·高级）。
     - `preempt_on_priority=false` 时只提前排队，不打断当前运行号。
 14. **无人值守**：只要会话进入挂号系统（有活动号、等待号或被暂挂/保留的号；本会话已取号、正在运行或等待都算），插件自动接管它的普通提问：优先选标签包含「推荐」或 `Recommended` 的选项（提交时只去掉末尾英文 `(Recommended)` 后缀），没有推荐标记选第一项；多选选所有推荐项，没有推荐选第一项；只有自由输入时用 `custom` 回答固定文案「【无人值守】请按你的最佳判断选择最稳妥的方案继续执行，不要停下来等待用户回答。」。审批/计划评审类 `intent` 与空问题不接管。
-15. **停诊与恢复出诊**：`queue_stop` 把等待中（含暂挂/被抢占）的号转入 `clinic.suspended`，清空 `reserved`，不再叫新号；正在运行的号不打断，让它跑完本轮后正常收尾；停诊期间 `queue_join`/`queue_green`/`queue_priority`/`queue_reenroll`/`queue_reschedule` 均返回 `clinic_closed`；重复停诊返回 `already_closed`。停诊状态写入 `state.json`（`clinic.closed`），重启仍保持停诊且不会自动续跑停诊号。`queue_resume` 把停诊名单中的每个号按原类别/等级，从当前最大号+1 依次重新发号（旧号作废，记流水并带 `reopenedFrom`），插入等待队列并 `sortWaiting` 后自动重新调度叫号；没有停诊返回 `not_closed`，名单为空也能恢复出诊（`resumed: 0`）；停诊期间正在运行且未结束的号保持运行，结束后才叫新号。
+15. **停诊与恢复出诊**：`queue_stop` 把等待中（含暂挂/被抢占）的号转入 `clinic.suspended`，清空 `reserved`，不再叫新号；所有正在运行的号不打断，让它们各自跑完本轮后正常收尾；停诊期间 `queue_join`/`queue_green`/`queue_priority`/`queue_reenroll`/`queue_reschedule` 均返回 `clinic_closed`；重复停诊返回 `already_closed`。停诊状态写入 `state.json`（`clinic.closed`），重启仍保持停诊且不会自动续跑停诊号。`queue_resume` 把停诊名单中的每个号按原类别/等级，从当前最大号+1 依次重新发号（旧号作废，记流水并带 `reopenedFrom`），插入等待队列并 `sortWaiting` 后自动重新调度叫号；没有停诊返回 `not_closed`，名单为空也能恢复出诊（`resumed: 0`）；停诊期间正在运行且未结束的号保持运行，结束后才叫新号。
 16. **改诊**：`queue_reschedule` 默认改当前会话自己的号，也可用 `ticket` 指定别的号（运行中/等待/暂挂均可）。原号作废，取新号 `seq+1`，保留原 `priority` 与 `grade`，但**不保留原位置或暂挂优先**，在所属档位（先类别后等级）内排到最后；新号记录 `rescheduledFrom: 旧号`，流水 `moves` 记录 `{kind:'reschedule', from, to, sessionId, summary, priority, grade, wasActive}`。原号运行中会 `cancel` 当前回合并抑制自动续跑，未运行则直接从 `waiting` 移除，同时清理 `reserved` 占位；停诊期间拒绝；已停诊号需等 `queue_resume` 重新发号；找不到号返回 `not_found`。新号照常受冻结与无人值守规则约束。
 
 ---
@@ -773,6 +823,7 @@ ln -s "<插件根目录>/dsh-queue" ~/.dsh/profiles/<profile>/node_modules/@duma
 | `notifyTriggers.done` | `notify_triggers.done` | boolean | `false` | true/false | 号完成通知；默认关避免刷屏，任务少可开 |
 | `notifyTriggers.error` | `notify_triggers.error` | boolean | `true` | true/false | 叫号失败通知；建议保持开启 |
 | `nearThreshold` | `near_threshold` | number（整数） | `1` | 0–20；0=关闭 | 前面剩几位时提醒「即将到号」。队列慢建议 1 或 2；太大会刷屏 |
+| `doctorCount` | `doctor_count` | number（整数） | `1` | 任意正整数（不设固定上限）；非法/小于 1 回落 `1`（修改时传非法值直接拒绝） | 坐诊位数量 = 同时运行的活动号上限。默认 `1`（原来的串行叫号）；想同时跑多个会话时调大。调大后立即补叫排队号；调小不会打断已运行的号，只是不再补叫，等运行数降到上限以下再继续叫号；实际并发不会超过当前排队号数 |
 | `preemptOnGreen` | `preempt_on_green` | boolean | `true` | true/false | 急诊类别是否抢占当前档位更低的运行号（暂挂后恢复）。不想被急诊打断设为 false |
 | `preemptOnPriority` | `preempt_on_priority` | boolean | `true` | true/false | 插队类别/挂号高等级是否抢占当前档位更低的运行号。设为 false 后只提前排队不打断当前号 |
 | `freezeWaiting` | `freeze_waiting` | boolean | `true` | true/false | 等待中的会话是否冻结（不允许提前跑）。通常 true；排障或特殊需要可关 |
@@ -805,6 +856,7 @@ ln -s "<插件根目录>/dsh-queue" ~/.dsh/profiles/<profile>/node_modules/@duma
     "error": true
   },
   "nearThreshold": 1,
+  "doctorCount": 1,
   "preemptOnGreen": true,
   "preemptOnPriority": true,
   "freezeWaiting": true,
@@ -828,7 +880,7 @@ ln -s "<插件根目录>/dsh-queue" ~/.dsh/profiles/<profile>/node_modules/@duma
 | --- | --- | --- | --- |
 | GET | `/state` 或 `/snapshot` | 无 | `{ ok:true, ...queueSnapshot, config:{...configSummary} }`，给侧栏用 |
 | GET | `/config` | 无 | `{ ok:true, config, triggerKeys, triggerLabels, paths:{dataDir, configPath, statePath} }` |
-| POST | `/config` | JSON 颜色驼峰字段：`enabled`、`notifyEnabled`、`targetAccountIds`、`notifyTriggers`、`nearThreshold`、`preemptOnGreen`、`preemptOnPriority`、`freezeWaiting`、`settleDelayMs`、`avgDefaultSeconds`、`dryRun`、`autoRecover`、`autoNewSessionOnOverflow`、`autoRecoverMaxAttempts`、`autoRecoverDelayMs`；只传要改的字段 | `{ ok:true, config:{...} }`；随后实时落盘 |
+| POST | `/config` | JSON 驼峰字段：`enabled`、`notifyEnabled`、`targetAccountIds`、`notifyTriggers`、`nearThreshold`、`doctorCount`、`preemptOnGreen`、`preemptOnPriority`、`freezeWaiting`、`settleDelayMs`、`avgDefaultSeconds`、`dryRun`、`autoRecover`、`autoNewSessionOnOverflow`、`autoRecoverMaxAttempts`、`autoRecoverDelayMs`；只传要改的字段 | `{ ok:true, config:{...} }`；随后实时落盘。`doctorCount` 须为正整数（≥1，不设固定上限），否则 400 |
 | GET | `/accounts` | 无 | `{ ok:true, accounts:[{ id, name, channel, usable, groupLabel }] }`；通知依赖不可用时 `{ok:false, accounts:[], error}` |
 | POST | `/test-notify` | 无（或空对象） | `{ ok:true, ... }` 或 `{ ok:false, ... }`（取决于推送目标） |
 | POST | `/cancel` | `{ "ticket": "A003" }` 或 `{ "sessionId": "..." }`（`ticket` 优先；都空则由服务返回失败） | 与取消操作对应结果 JSON |
@@ -1046,24 +1098,39 @@ dsh-queue/
 
 ### 13.5 状态文件 `state.json`（示意与字段）
 
-> 内部 schema 可能随版本演进，以下为 0.6.0 结构概览；优先用工具/API 操作，不建议手改。示例中的 ID/时间为占位。
+> 内部 schema 可能随版本演进，以下为 0.8.1 结构概览（含多坐诊位字段）；优先用工具/API 操作，不建议手改。示例中的 ID/时间为占位。
 
 ```json
 {
   "version": 1,
   "seq": 5,
   "ticketDay": "2026-12-29",
-  "active": {
-    "ticket": "A001",
-    "sessionId": "sess-active",
-    "summary": "整理发布说明",
-    "priority": "normal",
-    "grade": "ordinary",
-    "status": "running",
-    "startedAt": 1798600000000,
-    "calledAt": 1798600000000,
-    "observedRunning": true
-  },
+  "doctorCount": 2,
+  "actives": [
+    {
+      "ticket": "A001",
+      "sessionId": "sess-active-1",
+      "summary": "整理发布说明",
+      "priority": "normal",
+      "grade": "ordinary",
+      "status": "running",
+      "startedAt": 1798600000000,
+      "calledAt": 1798600000000,
+      "observedRunning": true
+    },
+    {
+      "ticket": "A003",
+      "sessionId": "sess-active-2",
+      "summary": "跑回归测试",
+      "priority": "normal",
+      "grade": "ordinary",
+      "status": "running",
+      "startedAt": 1798600000500,
+      "calledAt": 1798600000500,
+      "observedRunning": true
+    }
+  ],
+  "active": null,
   "waiting": [
     {
       "ticket": "A002",
@@ -1094,7 +1161,7 @@ dsh-queue/
 }
 ```
 
-- `active`：`null` 或无；字段 `ticket, sessionId, summary, priority('green'|'priority'|'normal'), grade('special'|'high'|'ordinary'), status('calling'|'running'|'preempted'), startedAt, calledAt, observedRunning`，抢占时可能有 `preemptedBy`；暂挂停放时等待行记录 `pausedReason`（`green`/`priority`/`grade`/`restart` 等）。
+- `doctorCount`：同时运行的活动号上限（任意正整数，默认 1）。活动号统一存放在 `actives[]`，数组内每个元素字段为 `ticket, sessionId, summary, priority('green'|'priority'|'normal'), grade('special'|'high'|'ordinary'), status('running'|'preempted' 等), startedAt, calledAt, observedRunning`，抢占时可能有 `preemptedBy`；`active` 是兼容旧代码/旧状态的派生字段（单号时是首项，否则为 `null`），读写以 `actives[]` 为准。暂挂停放时等待行记录 `pausedReason`（`green`/`priority`/`grade`/`restart` 等）。
 - `waiting[]`：`ticket, sessionId, summary, priority, grade, enqueuedAt, afterSessionId, gate, freezeArmed, paused?, pausedAt?, pausedReason?, nearNotified?, rescheduledFrom?, reopenedFrom?`。等待数组经 `sortWaiting` 排序；加载旧状态时 `normalizeState` 自动归一化（补默认等级、重排）。
 - `reserved[]`：运行中但尚未正式入队的顶层会话占号（`ticket, sessionId, reservedAt, reason:'running'`）；停诊时清空。
 - `clinic`：`closed`（boolean）、`closedAt`、`suspended[]`（停诊名单，保留原 `priority`/`grade`/摘要/入队时间/暂挂信息等）。`queue_resume` 后旧号作废并重新发号并记 `reopenedFrom`。
@@ -1182,7 +1249,7 @@ dsh-queue/
 
 8. **要先有“上一个会话 ID”吗？** 不强制。不填 `after_session_id` 就排到队尾；填了则按前置会话规则等待/排序。
 9. **每个会话能排多个号吗？** 不能。同一会话重复取号会返回已有票；想换可以改诊或重新挂号。
-10. **能同时跑多个号吗？** 不能，默认全局串行，同一时刻只有一个活动号（这是设计目标）。
+10. **能同时跑多个号吗？** 能。默认 `doctorCount=1` 时是全局串行、同一时刻只有一个活动号；把 `doctor_count`（或侧栏「同时运行的任务数（坐诊位）」）调成大于 1 的任意正整数后，最多同时运行那么多个号（实际并发不超过排队号数）。调大立即补叫；调小不会打断正在运行的号，只会等运行数降到上限以下再继续叫号。
 11. **“上一个对话结束了”怎么算？** 见第六节第 3 条：Agent 不运行、控制器不 running、无排队输入、无待处理审批/提问、无 active+armed 自动续轮，并稳定 `settleDelayMs`（默认 1.2 秒）。
 12. **排队期间我能进那个会话发消息吗？** 能发，但等待冻结会拒绝它的步骤（等于暂不执行），到号后恢复；可在 `queue_status` 看到它仍等待。不建议催它。
 13. **号码会重复或回绕吗？** 同一天内 `seq` 持久化递增不回绕；跨天后按重置规则重排，详见第 14 题。
@@ -1201,7 +1268,7 @@ dsh-queue/
 23. **急诊会打断正在跑的吗？** 默认会（`preempt_on_green=true`），且只抢占复合档位比它低的运行号：取消当前回合→立即暂挂→急诊先跑→完成后自动恢复。同档或更高档不会被打断。
 24. **插队会抢占谁？** `preempt_on_priority=true` 时只抢占复合档位更低的运行号（例如 插队·普通 可抢占所有挂号档及更低插队档，但不抢占急诊任意档或同档/更高插队档）；同档/更高档不抢占。
 25. **被暂挂的号会丢吗？** 不会。保留原号、进度与暂挂原因，排在抢占者之后，等抢占者完成后自动恢复；可连续多次被抢占并按恢复链恢复。
-26. **新来的急诊能插到正在跑的急诊前面吗？** 只有新号复合档位更高且开启对应抢占时才可（如急诊·高级 对 急诊·普通，或急诊·特级 对 急诊·高级）；同档不会抢占（同级新号排在旧号之后/等待队列），且同一时刻始终只有一个活动号。
+26. **新来的急诊能插到正在跑的急诊前面吗？** 只有新号复合档位更高且开启对应抢占时才可（如急诊·高级 对 急诊·普通，或急诊·特级 对 急诊·高级）；同档不会抢占（同级新号排在旧号之后/等待队列）。默认 `doctorCount=1` 时同一时刻只有一个活动号；多个坐诊位时只抢占档位更低的运行号，同档或更高档的运行号不受影响。
 27. **已经被暂挂的号还能插队/升等级吗？会换号吗？** `queue_green` / `queue_priority` 对已有暂挂/等待号会保留原号并提升到对应档位（未指定等级时保留原等级，不降级）；急诊号不会被降级为低类别（`already_green`）。等待队列同档按票号升序，暂挂同档最前。
 28. **怎么关闭抢占？** 分别 `queue_config({ preempt_on_green: false })` 和/或 `queue_config({ preempt_on_priority: false })`；关闭急诊抢占可只关前者。关闭后高优先级号仍排在前面，只是不打断当前运行号。
 29. **九档颜色能改吗？** 在 `@duma520/dsh-busy-workspace` ≥1.4.0-compat.1 的「排队叫号设置…」里可改九个等级色（留空跟随状态色）、七个状态色；实时保存。本插件本身不管界面颜色。
@@ -1256,10 +1323,10 @@ dsh-queue/
 - 通知依赖外部插件 `@duma520/dsh-turn-notify` 与 `@duma520/dsh-notify-sender` 的可用账号；推送失败只记日志，不影响排队；没有内置短信/邮件通道。
 - 侧栏 UI 依赖可选插件 `@duma520/dsh-busy-workspace`（≥1.6.0-compat.1 才显示停诊/改诊）；本仓库不包含 busy-workspace 源码或安装包。
 - 本插件 `private: true`，不发布 npm；从 GitHub 获取并需手工在 profile 登记（或由支持本地安装的 DSH 工具安装）。
-- 不保证 `tool` 级自动化测试覆盖所有工具封装（当前回归 44 项主要集中在模型与 service 层；工具层可人工/脚本另行验证）；配置中 `settleDelayMs`/`avgDefaultSeconds` 只能改文件或 API。
+- 不保证 `tool` 级自动化测试覆盖所有工具封装（当前回归 59 项主要集中在模型与 service 层；工具层可人工/脚本另行验证）；配置中 `settleDelayMs`/`avgDefaultSeconds` 只能改文件或 API。
 - 推送 `done` 默认关闭以免刷屏；历史记录/日志不自动滚动清理；重试计数（暂时性叫号失败）为进程内状态，重启后重新计算。
 - 界面显示的预计等待时间只是基于 `avgDefaultSeconds` 的估算，不代表真实任务耗时；实际每号耗时取决于模型与任务。
-- 所有冰山边缘的兼容性以当前 `0.6.0` 与声明 DSH 版本为准；升级 DSH 后请先回归验证再投产。
+- 所有冰山边缘的兼容性以当前 `0.8.1` 与声明 DSH 版本为准；升级 DSH 后请先回归验证再投产。
 
 ---
 
@@ -1269,7 +1336,7 @@ dsh-queue/
 
 ```text
 dsh-queue/
-├─ package.json            @duma520/dsh-queue 0.6.0（Node ESM，private）
+├─ package.json            @duma520/dsh-queue 0.8.1（Node ESM，private）
 ├─ cordis.patch.yml        DSH bundle 声明，插入 id: dsh-queue
 ├─ lib/
 │  ├─ index.js             apply(ctx)：10 个工具、Web API、生命周期

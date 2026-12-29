@@ -381,7 +381,8 @@ await check('持久化：状态写入 state.json，重新加载后号码/队列/
     r2 = await first.svc.join({ sessionId: 's2', afterSessionId: 's1', summary: '持久二' })
     const raw = JSON.parse(fs.readFileSync(path.join(tmp, 'state.json'), 'utf8'))
     assert.equal(raw.seq, 2)
-    assert.equal(raw.active.ticket, 'A001')
+    assert.equal(raw.actives[0].ticket, 'A001')
+    assert.equal(raw.active, undefined, '新状态不再落盘单数 active，旧字段只在读取时兼容迁移')
     assert.equal(raw.waiting[0].ticket, 'A002')
     const cfgRaw = JSON.parse(fs.readFileSync(path.join(tmp, 'config.json'), 'utf8'))
     assert.equal(cfgRaw.settleDelayMs, 200)
@@ -1798,6 +1799,550 @@ await check('模型：停诊名单与 rescheduledFrom 往返归一化、停诊�
   assert.equal(s4.clinic.suspended[0].grade, 'high')
   assert.ok(s4.clinic.suspended[0].suspendedAt === 4)
   assert.equal(model.resetTicketsForNewDay(s4, Date.now() + 2 * 86400000), null)
+})
+
+// ── 坐诊位（doctorCount）：多号并排运行 ─────────────────────────────────
+await check('坐诊位：默认 1、正整数校验（拒绝 0/负数/小数/布尔/空值）与配置实时落盘', async () => {
+  assert.equal(paths.defaultConfig().doctorCount, 1)
+  assert.equal(paths.normalizeDoctorCount(4), 4)
+  assert.equal(paths.normalizeDoctorCount('3'), 3)
+  for (const bad of [0, -1, 1.5, '', '  ', 'abc', null, undefined, true, false, NaN, Infinity, {}, [], [2]]) {
+    assert.equal(paths.normalizeDoctorCount(bad, null), null, `非法坐诊位应拒绝：${String(bad)}`)
+  }
+  assert.equal(paths.mergeConfig({ doctorCount: 2 }, null).doctorCount, 2)
+  assert.equal(paths.mergeConfig({ doctorCount: 0 }, null).doctorCount, 1, '非法旧值回落默认 1')
+  const base3 = paths.mergeConfig({ doctorCount: 3 }, null)
+  assert.equal(paths.mergeConfig(base3, { doctorCount: -2 }).doctorCount, 3, '非法补丁保留旧值，不静默变 1')
+  freshStore()
+  const env = makeEnv({ s1: {} })
+  const { svc } = makeService(env)
+  try {
+    await svc.updateConfig({ doctorCount: 2 })
+    assert.equal(svc.getConfig().doctorCount, 2)
+    assert.equal(svc.snapshot().doctors.limit, 2)
+    assert.equal(JSON.parse(fs.readFileSync(path.join(tmp, 'config.json'), 'utf8')).doctorCount, 2, 'doctorCount 应实时落盘')
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('坐诊位模型：旧 active 迁移为一位、多 actives 归一化、快照按 doctorCount 输出', async () => {
+  const legacy = model.normalizeState({
+    seq: 1,
+    active: { ticket: 'A001', sessionId: 'old', summary: '旧状态', priority: 'normal', grade: 'ordinary', status: 'running', startedAt: 100 },
+    waiting: [],
+  })
+  assert.equal(model.activesOf(legacy).length, 1)
+  assert.equal(legacy.actives[0].sessionId, 'old')
+  const raw = {
+    seq: 3,
+    actives: [
+      { ticket: 'A001', sessionId: 's1', summary: '一', priority: 'normal', grade: 'ordinary', status: 'running', startedAt: 100 },
+      { ticket: 'A002', sessionId: 's2', summary: '二', priority: 'normal', grade: 'ordinary', status: 'preempted', startedAt: 110, preemptedBy: 'green' },
+    ],
+    waiting: [{ ticket: 'A003', sessionId: 's3', summary: '三', priority: 'normal', grade: 'ordinary', enqueuedAt: 120 }],
+  }
+  const restored = model.normalizeState(raw)
+  assert.equal(restored.actives.length, 2)
+  assert.equal(restored.actives[0].ticket, 'A001')
+  assert.equal(restored.actives[1].status, 'preempted')
+  assert.equal(restored.actives[1].preemptedBy, 'green')
+  assert.equal(model.totalTickets(restored), 3)
+  const snap = model.snapshot(restored, 1000, { doctorCount: 3 })
+  assert.equal(snap.doctors.limit, 3)
+  assert.equal(snap.doctors.running, 1)
+  assert.deepEqual(snap.actives.map((a) => a.ticket), ['A001'])
+  assert.equal(snap.active.ticket, 'A001')
+  assert.equal(snap.rows.find((r) => r.ticket === 'A002').state, 'paused')
+  assert.equal(snap.rows.find((r) => r.ticket === 'A003').state, 'waiting')
+  assert.equal(snap.totals.active, 1)
+  assert.equal(snap.totals.paused, 1)
+})
+
+await check('坐诊位：doctorCount=2 时两个号并排运行，满员不叫第三个，有空位自动补位', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {}, s2: {}, s3: {} })
+  const { svc } = makeService(env)
+  try {
+    await svc.updateConfig({ doctorCount: 2 })
+    const r1 = await svc.join({ sessionId: 's1', summary: '并排甲' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, 's1 叫号')
+    const r2 = await svc.join({ sessionId: 's2', summary: '并排乙' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's2'), 2000, 's2 叫号')
+    assert.equal(r1.ticket, 'A001')
+    assert.equal(r2.ticket, 'A002')
+    let snap = svc.snapshot()
+    assert.deepEqual(snap.actives.map((a) => a.ticket), ['A001', 'A002'])
+    assert.equal(snap.doctors.limit, 2)
+    assert.equal(snap.doctors.running, 2)
+    assert.equal(env.calls.some((c) => c.type === 'cancel'), false, '有空位时并排运行不应抢占取消')
+
+    const r3 = await svc.join({ sessionId: 's3', summary: '并排丙' })
+    assert.equal(r3.ticket, 'A003')
+    await sleep(350)
+    assert.ok(!env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's3'), '满员时第三个号不应被叫号')
+    assert.equal(svc.snapshot().totals.active, 2)
+    assert.equal(svc.snapshot().actives.some((a) => a.ticket === 'A003'), false)
+
+    env.finish('s1')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's3'), 3000, 'A003 补位叫号')
+    snap = svc.snapshot()
+    assert.deepEqual(snap.actives.map((a) => a.ticket), ['A002', 'A003'])
+    assert.equal(env.calls.some((c) => c.type === 'cancel'), false, '补位也不应取消仍在运行的 s2')
+    env.finish('s2')
+    env.finish('s3')
+    await waitFor(() => svc.snapshot().totals.total === 0, 3000, '三个号全部完成')
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('坐诊位：调大立即补位并行，调小不取消在跑任务、空位不够时不再多叫', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {}, s2: {}, s3: {} })
+  const { svc } = makeService(env)
+  try {
+    assert.equal(svc.getConfig().doctorCount, 1)
+    await svc.join({ sessionId: 's1', summary: '串行甲' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, 's1 叫号')
+    await svc.join({ sessionId: 's2', summary: '串行乙' })
+    await sleep(300)
+    assert.ok(!env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's2'), '默认 1 位时 s2 必须等待')
+
+    await svc.updateConfig({ doctorCount: 2 })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's2'), 3000, '调大后 s2 立即补位')
+    assert.deepEqual(svc.snapshot().actives.map((a) => a.ticket), ['A001', 'A002'])
+
+    await svc.join({ sessionId: 's3', summary: '串行丙' })
+    await sleep(300)
+    assert.ok(!env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's3'), '满员后 s3 等待')
+    await svc.updateConfig({ doctorCount: 1 })
+    await sleep(300)
+    assert.equal(svc.snapshot().doctors.limit, 1)
+    assert.deepEqual(svc.snapshot().actives.map((a) => a.ticket), ['A001', 'A002'], '调小坐诊位不得取消已在跑的任务')
+    assert.equal(env.calls.some((c) => c.type === 'cancel'), false)
+
+    env.finish('s1')
+    await sleep(350)
+    assert.equal(svc.snapshot().actives.some((a) => a.ticket === 'A003'), false, '还剩 1 个在跑已满 1 位，不叫 s3')
+    env.finish('s2')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's3'), 3000, '全部空闲后再叫 s3')
+    env.finish('s3')
+    await waitFor(() => svc.snapshot().totals.total === 0, 3000, '清空')
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('坐诊位：有空位时绿通直接并行不抢占，不取消任何在跑任务', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {}, s2: {} })
+  const { svc } = makeService(env)
+  try {
+    await svc.updateConfig({ doctorCount: 2 })
+    await svc.join({ sessionId: 's1', summary: '普通任务' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, 's1 叫号')
+    const g = await svc.green({ sessionId: 's2', summary: '急件' })
+    assert.equal(g.ok, true)
+    assert.equal(g.ticket, 'A002')
+    assert.equal(g.preemptTicket, null)
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's2'), 2000, '急件叫号')
+    assert.equal(env.calls.some((c) => c.type === 'cancel'), false)
+    assert.deepEqual(svc.snapshot().actives.map((a) => a.ticket), ['A001', 'A002'])
+    env.finish('s1')
+    env.finish('s2')
+    await waitFor(() => svc.snapshot().totals.total === 0, 3000, '清空')
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('坐诊位：满员时绿通只抢占档位最低的一个运行号，被抢占号随后恢复', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {}, s2: {}, s3: {} })
+  const { svc } = makeService(env)
+  try {
+    await svc.updateConfig({ doctorCount: 2 })
+    await svc.join({ sessionId: 's1', summary: '普通甲' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, 's1 叫号')
+    await svc.join({ sessionId: 's2', summary: '高级乙', grade: 'high' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's2'), 2000, 's2 叫号')
+    const g = await svc.green({ sessionId: 's3', summary: '急诊丙' })
+    assert.equal(g.ok, true)
+    assert.equal(g.ticket, 'A003')
+    assert.equal(g.preemptTicket, 'A001', '满员时只抢最低档 A001，不抢高级的 A002')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's3'), 3000, '急诊丙叫号')
+    assert.deepEqual(env.calls.filter((c) => c.type === 'cancel').map((c) => c.sessionId), ['s1'])
+    let snap = svc.snapshot()
+    assert.deepEqual(snap.actives.map((a) => a.ticket), ['A002', 'A003'])
+    assert.equal(snap.doctors.running, 2)
+    const pausedRow = snap.rows.find((r) => r.ticket === 'A001')
+    assert.equal(pausedRow.state, 'paused')
+    assert.equal(pausedRow.pausedReason, 'green')
+
+    env.finish('s3')
+    await waitFor(() => env.calls.filter((c) => c.type === 'prompt' && c.sessionId === 's1').length >= 2, 3000, 'A001 恢复运行')
+    snap = svc.snapshot()
+    assert.deepEqual(snap.actives.map((a) => a.ticket), ['A002', 'A001'])
+    env.finish('s2')
+    env.finish('s1')
+    await waitFor(() => svc.snapshot().totals.total === 0, 3000, '清空')
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('坐诊位：满员时高等级普通号抢占最低档运行号，同级不抢占', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {}, s2: {}, s3: {}, s4: {} })
+  const { svc } = makeService(env)
+  try {
+    await svc.updateConfig({ doctorCount: 2 })
+    await svc.join({ sessionId: 's1', summary: '特级甲', grade: 'special' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, 's1 叫号')
+    await svc.join({ sessionId: 's2', summary: '普通乙', grade: 'ordinary' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's2'), 2000, 's2 叫号')
+    const r3 = await svc.join({ sessionId: 's3', summary: '高级丙', grade: 'high' })
+    assert.equal(r3.ticket, 'A003')
+    assert.equal(r3.preemptTicket, 'A002', '只抢档位更低的普通乙，不碰特级甲')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's3'), 3000, 's3 叫号')
+    assert.deepEqual(env.calls.filter((c) => c.type === 'cancel').map((c) => c.sessionId), ['s2'])
+    let snap = svc.snapshot()
+    assert.deepEqual(snap.actives.map((a) => a.ticket), ['A001', 'A003'])
+    assert.equal(snap.rows.find((r) => r.ticket === 'A002').state, 'paused')
+
+    // 再来的普通号不抢占正在跑的特级/高级号，只排队
+    const r4 = await svc.join({ sessionId: 's4', summary: '普通丁', grade: 'ordinary' })
+    assert.equal(r4.ticket, 'A004')
+    assert.equal(r4.preemptTicket, null)
+    await sleep(300)
+    assert.ok(!env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's4'))
+    assert.deepEqual(env.calls.filter((c) => c.type === 'cancel').map((c) => c.sessionId), ['s2'])
+
+    env.finish('s3')
+    await waitFor(() => env.calls.filter((c) => c.type === 'prompt' && c.sessionId === 's2').length >= 2, 3000, 'A002 恢复')
+    snap = svc.snapshot()
+    assert.deepEqual(snap.actives.map((a) => a.ticket), ['A001', 'A002'])
+    env.finish('s1')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's4'), 3000, 's4 补位')
+    env.finish('s2')
+    env.finish('s4')
+    await waitFor(() => svc.snapshot().totals.total === 0, 3000, '清空')
+  } finally {
+    svc.dispose()
+  }
+})
+
+// ── 双线（门诊 A / 住院 B） ─────────────────────────────────────────────
+await check('双线模型：A/B 独立编号、B 只按三档排序、往返归一化与快照', async () => {
+  const s = model.createState()
+  const a1 = model.addTicket(s, { sessionId: 'a1', summary: '门诊一' })
+  const b1 = model.addTicket(s, { sessionId: 'b1', summary: '住院一', grade: 'special', line: 'inpatient', priority: 'green' })
+  const a2 = model.addTicket(s, { sessionId: 'a2', summary: '门诊二', grade: 'high' })
+  const b2 = model.addTicket(s, { sessionId: 'b2', summary: '住院二', grade: 'ordinary', line: 'inpatient' })
+  const b3 = model.addTicket(s, { sessionId: 'b3', summary: '住院三', grade: 'high', line: 'inpatient' })
+  assert.equal(a1.ticket, 'A001')
+  assert.equal(a2.ticket, 'A002')
+  assert.equal(b1.ticket, 'B001')
+  assert.equal(b2.ticket, 'B002')
+  assert.equal(b3.ticket, 'B003')
+  assert.equal(s.waiting.find((x) => x.ticket === 'B001').priority, 'normal', '住院号不支持绿通类别')
+  assert.equal(model.lineOf(s.waiting.find((x) => x.ticket === 'B003')), 'inpatient')
+  assert.equal(model.levelLabel('normal', 'special', 'inpatient'), '住院·特级')
+  const bWait = s.waiting.filter((x) => x.line === 'inpatient').map((x) => x.ticket)
+  assert.deepEqual(bWait, ['B001', 'B003', 'B002'], '住院线：特级 > 高级 > 普通，同档按票号')
+  const restored = model.normalizeState(JSON.parse(JSON.stringify(s)))
+  assert.equal(restored.seq, 2)
+  assert.equal(restored.inpatientSeq, 3)
+  assert.equal(restored.waiting.filter((x) => x.line === 'outpatient').length, 2)
+  assert.equal(restored.waiting.filter((x) => x.line === 'inpatient').length, 3)
+  const legacy = model.normalizeState({ version: 1, seq: 2, waiting: [{ ticket: 'A001', sessionId: 'old' }] })
+  assert.equal(legacy.waiting[0].line, 'outpatient', '旧状态无 line 自动归门诊')
+  assert.equal(legacy.inpatientSeq, 0)
+  const snap = model.snapshot(restored, Date.now(), { doctorCount: 1, inpatientDoctorCount: 2 })
+  assert.equal(snap.doctors.limit, 1)
+  assert.equal(snap.inpatient.doctors.limit, 2)
+  assert.equal(snap.rows.filter((r) => r.line === 'inpatient').length, 3)
+  assert.equal(snap.rows.find((r) => r.ticket === 'B001').level, '住院·特级')
+})
+
+await check('双线调度：默认 A001 与 B001 各自占一条线同时运行，互不抢坐诊位', async () => {
+  freshStore()
+  const env = makeEnv({ a1: {}, b1: {}, a2: {}, b2: {} })
+  const { svc } = makeService(env)
+  try {
+    assert.equal(svc.getConfig().doctorCount, 1)
+    assert.equal(svc.getConfig().inpatientDoctorCount, 1)
+    const ra = await svc.join({ sessionId: 'a1', summary: '门诊任务' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'a1'), 2000, 'A001 叫号')
+    const rb = await svc.join({ sessionId: 'b1', summary: '住院任务', grade: 'high', line: 'inpatient' })
+    assert.equal(rb.ticket, 'B001')
+    assert.equal(rb.level, '住院·高级')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'b1'), 2000, 'B001 叫号')
+    assert.equal(ra.ticket, 'A001')
+    const promptB = env.calls.find((c) => c.type === 'prompt' && c.sessionId === 'b1')
+    assert.match(promptB.text, /住院线（B 号）/)
+    assert.match(promptB.text, /B001/)
+    assert.equal(env.calls.some((c) => c.type === 'cancel'), false, '双线独立坐诊位，不抢占')
+    let snap = svc.snapshot()
+    assert.deepEqual(snap.actives.map((x) => x.ticket), ['A001'])
+    assert.deepEqual(snap.inpatient.actives.map((x) => x.ticket), ['B001'])
+    assert.equal(snap.totals.active, 2)
+    await svc.join({ sessionId: 'a2', summary: '门诊排队' })
+    await svc.join({ sessionId: 'b2', summary: '住院排队', line: 'inpatient' })
+    await sleep(300)
+    assert.equal(env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'a2'), false)
+    assert.equal(env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'b2'), false)
+    assert.match(svc.renderStatus(), /门诊（doctorCount=1）当前运行 1\/1 ｜ 住院（inpatientDoctorCount=1）当前运行 1\/1/)
+    env.finish('b1')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'b2'), 3000, 'b2 住院补位')
+    assert.equal(env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'a2'), false, 'B 线收尾不应放出 A 线满员外的号')
+    env.finish('a1')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'a2'), 3000, 'a2 门诊补位')
+    env.finish('a2'); env.finish('b2')
+    await waitFor(() => svc.snapshot().totals.total === 0, 3000, '双线清空')
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('双线：住院线满员时高等级抢占低等级（只抢 B 线，同为 B 普通不抢）', async () => {
+  freshStore()
+  const env = makeEnv({ b1: {}, b2: {}, b3: {}, a1: {} })
+  const { svc } = makeService(env)
+  try {
+    await svc.join({ sessionId: 'b1', summary: '住院普通', grade: 'ordinary', line: 'inpatient' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'b1'), 2000, 'B001 叫号')
+    const low = await svc.join({ sessionId: 'b2', summary: '住院另一个普通', grade: 'ordinary', line: 'inpatient' })
+    assert.equal(low.ticket, 'B002')
+    assert.equal(low.preemptTicket, null, '同为普通不抢占')
+    const high = await svc.join({ sessionId: 'b3', summary: '住院高级', grade: 'high', line: 'inpatient' })
+    assert.equal(high.ticket, 'B003')
+    assert.equal(high.preemptTicket, 'B001', '住院满员时高级只抢普通 B001')
+    assert.deepEqual(env.calls.filter((c) => c.type === 'cancel').map((c) => c.sessionId), ['b1'])
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'b3'), 3000, 'B003 叫号')
+    const ra = await svc.join({ sessionId: 'a1', summary: '门诊并行' })
+    assert.equal(ra.ticket, 'A001')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'a1'), 2000, 'A001 与 B003 并行')
+    assert.deepEqual(svc.snapshot().inpatient.actives.map((x) => x.ticket), ['B003'])
+    assert.deepEqual(svc.snapshot().actives.map((x) => x.ticket), ['A001'])
+    env.finish('b3')
+    await waitFor(() => env.calls.filter((c) => c.type === 'prompt' && c.sessionId === 'b1').length >= 2, 3000, 'B001 恢复')
+    assert.deepEqual(svc.snapshot().inpatient.actives.map((x) => x.ticket), ['B001'])
+    env.finish('b1')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'b2'), 3000, 'B002 补位')
+    env.finish('b2'); env.finish('a1')
+    await waitFor(() => svc.snapshot().totals.total === 0, 3000, '双线清空')
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('转线：A→B 补默认普通后重新叫号；B→A 补默认挂号普通并重取 A 号；拒绝同线与非法目标', async () => {
+  freshStore()
+  const env = makeEnv({ a1: {}, a2: {}, b1: {}, b2: {} })
+  const { svc } = makeService(env)
+  try {
+    await svc.join({ sessionId: 'a1', summary: '门诊运行' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'a1'), 2000, 'A001 叫号')
+    await svc.join({ sessionId: 'a2', summary: '待转住院' })
+    const t1 = await svc.transfer({ sessionId: 'a2', targetLine: 'inpatient' })
+    assert.equal(t1.ok, true)
+    assert.equal(t1.oldTicket, 'A002')
+    assert.equal(t1.ticket, 'B001')
+    assert.equal(t1.level, '住院·普通')
+    assert.equal(t1.wasActive, false)
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'a2' && /B001/.test(c.text)), 3000, 'A002 转 B001 叫号')
+    assert.deepEqual(svc.snapshot().inpatient.actives.map((x) => x.ticket), ['B001'])
+    assert.deepEqual(svc.snapshot().actives.map((x) => x.ticket), ['A001'], '门诊 A001 不受转线影响')
+    const same = await svc.transfer({ sessionId: 'a2', targetLine: 'inpatient' })
+    assert.equal(same.ok, false)
+    assert.equal(same.code, 'same_line')
+    const t2 = await svc.transfer({ sessionId: 'a2', targetLine: 'outpatient' })
+    assert.equal(t2.ok, true)
+    assert.equal(t2.oldTicket, 'B001')
+    assert.notEqual(t2.ticket, 'A002')
+    assert.equal(t2.level, '挂号·普通')
+    assert.equal(t2.wasActive, true)
+    let snap = svc.snapshot()
+    assert.equal(snap.inpatient.actives.length, 0)
+    assert.equal(snap.rows.some((r) => r.ticket === 'A002' || r.ticket === 'B001'), false, '旧号线已作废')
+    env.finish('a1')
+    await waitFor(() => env.calls.filter((c) => c.type === 'prompt' && c.sessionId === 'a2').length >= 2, 3000, 'B001 转回新 A 号等待前号结束后叫号')
+    env.finish('a2')
+    await waitFor(() => svc.snapshot().totals.total === 0, 3000, '清空')
+    const t3 = await svc.transfer({ sessionId: 'ghost', targetLine: 'inpatient' })
+    assert.equal(t3.ok, false)
+    assert.equal(t3.code, 'not_found')
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('转线：运行中的号转到住院并指定高级，原回合撤销且新 B 号按住院线抢占规则', async () => {
+  freshStore()
+  const env = makeEnv({ a1: {}, b1: {} })
+  const { svc } = makeService(env)
+  try {
+    await svc.join({ sessionId: 'b1', summary: '住院普通在跑', grade: 'ordinary', line: 'inpatient' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'b1'), 2000, 'B001 叫号')
+    await svc.join({ sessionId: 'a1', summary: '门诊待转' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'a1'), 2000, 'A001 叫号')
+    const t = await svc.transfer({ sessionId: 'a1', targetLine: 'inpatient', grade: 'high' })
+    assert.equal(t.ok, true)
+    assert.equal(t.oldTicket, 'A001')
+    assert.equal(t.ticket, 'B002')
+    assert.equal(t.level, '住院·高级')
+    assert.equal(t.wasActive, true)
+    assert.ok(env.calls.some((c) => c.type === 'cancel' && c.sessionId === 'a1'), '运行中转账先撤销原回合')
+    assert.ok(t.preemptTicket === 'B001', '转住院高级后按 B 线规则抢占普通 B001')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'a1' && /B002/.test(c.text)), 3000, 'A001 转 B002 叫号')
+    const snap = svc.snapshot()
+    assert.deepEqual(snap.inpatient.actives.map((x) => x.ticket), ['B002'])
+    assert.equal(snap.actives.length, 0, '门诊线已无运行号')
+    const paused = snap.rows.find((x) => x.ticket === 'B001')
+    assert.equal(paused.state, 'paused')
+    env.finish('a1')
+    await waitFor(() => env.calls.filter((c) => c.type === 'prompt' && c.sessionId === 'b1').length >= 2, 3000, 'B001 恢复')
+    env.finish('b1')
+    await waitFor(() => svc.snapshot().totals.total === 0, 3000, '清空')
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('出院：住院号标记 discharged 并释放住院坐诊位；等待 B 号直接出院；门诊号拒绝且不受影响', async () => {
+  freshStore()
+  const env = makeEnv({ b1: {}, b2: {}, a1: {} })
+  const { svc } = makeService(env)
+  try {
+    await svc.join({ sessionId: 'b1', summary: '住院甲', line: 'inpatient' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'b1'), 2000, 'B001 叫号')
+    const rb2 = await svc.join({ sessionId: 'b2', summary: '住院乙', grade: 'ordinary', line: 'inpatient' })
+    assert.equal(rb2.ticket, 'B002')
+    const ra = await svc.join({ sessionId: 'a1', summary: '门诊甲' })
+    assert.equal(ra.ticket, 'A001')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'a1'), 2000, 'A001 叫号')
+    const bad = await svc.discharge({ sessionId: 'a1' })
+    assert.equal(bad.ok, false)
+    assert.equal(bad.code, 'not_inpatient')
+    assert.ok(svc.snapshot().actives.some((x) => x.ticket === 'A001'), '误调出院不影响门诊运行号')
+    const d1 = await svc.discharge({ sessionId: 'b1' })
+    assert.equal(d1.ok, true)
+    assert.equal(d1.ticket, 'B001')
+    assert.equal(d1.wasActive, true)
+    assert.equal(d1.outcome, 'discharged')
+    assert.ok(env.calls.some((c) => c.type === 'cancel' && c.sessionId === 'b1'), '运行中出院收尾当前回合')
+    const hist = svc.getState().history.find((h) => h.ticket === 'B001')
+    assert.equal(hist.outcome, 'discharged')
+    assert.equal(hist.line, 'inpatient')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'b2'), 3000, 'B002 补位')
+    const d2 = await svc.discharge({ sessionId: 'b2' })
+    assert.equal(d2.ok, true)
+    assert.equal(d2.wasActive, true)
+    await waitFor(() => svc.snapshot().inpatient.totals.total === 0, 3000, '住院线清空')
+    assert.deepEqual(svc.snapshot().actives.map((x) => x.ticket), ['A001'], '门诊 A001 仍在运行')
+    env.finish('a1')
+    await waitFor(() => svc.snapshot().totals.total === 0, 3000, '清空')
+    const none = await svc.discharge({ sessionId: 'b1' })
+    assert.equal(none.ok, false)
+    assert.equal(none.code, 'not_found')
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('双线停诊与恢复：两条线等待号一起入停诊名单，恢复后各自保留线路/档位、从各自号码续发', async () => {
+  freshStore()
+  const env = makeEnv({ a1: {}, a2: {}, b1: {}, b2: {} })
+  const { svc } = makeService(env)
+  try {
+    await svc.join({ sessionId: 'a1', summary: '门诊运行', grade: 'special' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'a1'), 2000, 'A001 叫号')
+    await svc.join({ sessionId: 'b1', summary: '住院运行', grade: 'high', line: 'inpatient' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'b1'), 2000, 'B001 叫号')
+    await svc.join({ sessionId: 'a2', summary: '门诊等待', grade: 'special' })
+    await svc.join({ sessionId: 'b2', summary: '住院等待', grade: 'high', line: 'inpatient' })
+    const stopped = await svc.stop()
+    assert.equal(stopped.ok, true)
+    assert.equal(stopped.suspendedCount, 2)
+    assert.deepEqual(stopped.moved.map((x) => x.ticket).sort(), ['A002', 'B002'])
+    assert.equal(svc.snapshot().rows.find((r) => r.ticket === 'A001').state, 'running')
+    assert.equal(svc.snapshot().rows.find((r) => r.ticket === 'B001').state, 'running')
+    const rejected = await svc.join({ sessionId: 'x', summary: '停诊期住院', line: 'inpatient' })
+    assert.equal(rejected.ok, false)
+    assert.equal(rejected.code, 'clinic_closed')
+    const resumed = await svc.resume()
+    assert.equal(resumed.ok, true)
+    assert.equal(resumed.resumed, 2)
+    const reopened = resumed.assignments.map((x) => `${x.from}->${x.to}:${x.line}:${x.grade}`).sort()
+    assert.deepEqual(reopened, ['A002->A003:outpatient:special', 'B002->B003:inpatient:high'])
+    const s = svc.snapshot()
+    assert.equal(s.rows.find((r) => r.sessionId === 'a2').line, 'outpatient')
+    assert.equal(s.rows.find((r) => r.sessionId === 'b2').line, 'inpatient')
+    assert.equal(s.rows.find((r) => r.sessionId === 'a2').level, '挂号·特级')
+    assert.equal(s.rows.find((r) => r.sessionId === 'b2').level, '住院·高级')
+    env.finish('a1'); env.finish('b1')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'b2'), 3000, 'B003 叫号')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'a2'), 3000, 'A003 叫号')
+    env.finish('a2'); env.finish('b2')
+    await waitFor(() => svc.snapshot().totals.total === 0, 3000, '清空')
+  } finally {
+    svc.dispose()
+  }
+})
+
+// ── 与 dsh-overflow-resume 协同：去重桥 + 非排号会话委托 ─────────────────
+await check('超窗续跑协同：排号会话留给排号处理，非排号会话委托；bridge 随服务注册/卸载', async () => {
+  freshStore()
+  const env = makeEnv({ q: {}, loose: {} })
+  const delegated = []
+  const hookKey = Symbol.for('duma520.dshOverflowResume')
+  const bridgeKey = Symbol.for('duma520.dshQueue')
+  globalThis[hookKey] = {
+    handleOverflow: (sid, reason, opts) => {
+      delegated.push({ sid, reason, opts })
+      return true
+    },
+  }
+  const { svc } = makeService(env)
+  try {
+    const bridge = globalThis[bridgeKey]
+    assert.ok(bridge && bridge.plugin === '@duma520/dsh-queue', '排号 bridge 应已注册')
+    assert.equal(bridge.ownsSession('loose'), false)
+    await svc.join({ sessionId: 'q', summary: '排号中的任务' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'q'), 2000, 'q 叫号')
+    assert.equal(bridge.ownsSession('q'), true, '排号中的会话应被识别为 ownsSession')
+
+    const reason = {
+      kind: 'error',
+      error: { code: 'PI_AI_ERROR', message: '422 {"code":"bili_gate_oversize_refusal_fallback","message":"... exceeds the model context window (1,000,000)"}' },
+    }
+    // 排号中的会话：即使 hook 可用，也不委托（留给排号自己的新会话逻辑）
+    svc._internals.autoRecoverOnTurnEnd('q', reason)
+    assert.equal(delegated.length, 0, '排号会话不应被委托给 overflow-resume')
+    const attemptsAfterQ = Array.from(svc._internals.autoAttempts.values()).reduce((sum, item) => sum + (item?.count ?? 0), 0)
+
+    // 非排号会话：委托给 hook，且不再走排号自己的续跑计数
+    svc._internals.autoRecoverOnTurnEnd('loose', reason)
+    assert.equal(delegated.length, 1, '非排号会话应委托')
+    assert.equal(delegated[0].sid, 'loose')
+    assert.equal(delegated[0].reason, reason)
+    assert.deepEqual(delegated[0].opts, { topLevel: true, fromQueue: true })
+    const attemptsAfterLoose = Array.from(svc._internals.autoAttempts.values()).reduce((sum, item) => sum + (item?.count ?? 0), 0)
+    assert.equal(attemptsAfterLoose, attemptsAfterQ, '委托成功后不应占用排号的续跑次数')
+
+    // hook 明确不接管时回退到排号原逻辑（登记一次续跑尝试）
+    globalThis[hookKey] = { handleOverflow: () => false }
+    svc._internals.autoRecoverOnTurnEnd('loose2', reason)
+    assert.equal(Array.from(svc._internals.autoAttempts.values())[0]?.count, 1, 'hook 不接管时应回退登记')
+  } finally {
+    if (globalThis[hookKey] && globalThis[hookKey].plugin !== '@duma520/dsh-queue') {
+      try { delete globalThis[hookKey] } catch { /* ignore */ }
+    }
+    svc.dispose()
+    assert.equal(globalThis[bridgeKey], undefined, 'dispose 后 bridge 应被清理')
+  }
 })
 
 // ── 汇总 ────────────────────────────────────────────────────────────────
