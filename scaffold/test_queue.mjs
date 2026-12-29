@@ -1,0 +1,1811 @@
+/**
+ * scaffold/test_queue.mjs —— @duma520/dsh-queue 离线回归（不连 DSH，也不发真通知）。
+ *
+ * 运行：node scaffold/test_queue.mjs
+ * 覆盖：取号/派号、按上一个会话ID排队（链式）、门控（上一个不在队列里）、
+ *       等待冻结（agent/pre-step reject）、到号投递、绿通抢占与暂挂恢复、
+ *       即将到号提醒、通知触发开关、状态持久化与重载恢复。
+ */
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+const here = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'))
+const root = path.resolve(here, '..')
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-queue-test-'))
+process.env.DSH_QUEUE_DIR = tmp
+
+const load = (rel) => import(pathToFileURL(path.join(root, rel)).href)
+const model = await load('lib/model.js')
+const paths = await load('lib/paths.js')
+const { createQueueService } = await load('lib/service.js')
+const recovery = await load('lib/recovery.js')
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+async function waitFor(predicate, timeout = 4000, label = 'condition') {
+  const start = Date.now()
+  while (Date.now() - start < timeout) {
+    if (await predicate()) return true
+    await sleep(25)
+  }
+  throw new Error('timeout waiting for ' + label)
+}
+
+// ── 假环境 ─────────────────────────────────────────────────────────────
+function makeEnv(sessions) {
+  const handlers = new Map()
+  const calls = []
+  const live = new Map()
+  for (const [id, opts] of Object.entries(sessions ?? {})) {
+    live.set(id, { live: opts.live !== false, running: opts.running === true, queue: [], pendingInput: [] })
+  }
+  const ctx = {
+    on(name, fn) {
+      if (!handlers.has(name)) handlers.set(name, [])
+      handlers.get(name).push(fn)
+      return () => {
+        const list = handlers.get(name) ?? []
+        const i = list.indexOf(fn)
+        if (i >= 0) list.splice(i, 1)
+      }
+    },
+    agents: {
+      get: (id) => (live.get(id)?.live ? { id } : undefined),
+      list: () => [...live.entries()].filter(([, v]) => v.live).map(([id]) => ({ id })),
+    },
+    goals: { get: () => undefined },
+    sessionController: {
+      async state({ sessionId }) {
+        const s = live.get(sessionId)
+        if (!s || !s.live) throw new Error('no session ' + sessionId)
+        return { cursor: 0, active: s.running, running: s.running, queue: s.queue, pendingInput: s.pendingInput }
+      },
+      async prompt(req, _signal) {
+        calls.push({ type: 'prompt', sessionId: req.sessionId, text: req.content?.[0]?.text ?? '', mode: req.mode, requestId: req.requestId })
+        const s = live.get(req.sessionId)
+        if (!s || !s.live) throw new Error('session not found: ' + req.sessionId)
+        s.running = true
+        return { accepted: true }
+      },
+      cancel({ sessionId }) {
+        calls.push({ type: 'cancel', sessionId })
+        const s = live.get(sessionId)
+        if (s) s.running = false
+        return {}
+      },
+    },
+  }
+  const emit = (name, ...args) => {
+    for (const fn of [...(handlers.get(name) ?? [])]) fn(...args)
+  }
+  const env = {
+    ctx,
+    calls,
+    live,
+    handlers,
+    emit,
+    /** 模拟某会话一次回合结束：running=false + api-session/status(false) + session/event(turn/end) */
+    finish(sessionId, reasonKind = 'completed') {
+      const s = live.get(sessionId)
+      if (s) s.running = false
+      emit('api-session/status', sessionId, false)
+      const reason = typeof reasonKind === 'string' ? { kind: reasonKind } : reasonKind
+      emit('session/event', { id: sessionId }, { type: 'turn/end', data: { reason } })
+    },
+    /** 模拟会话开始一个回合 */
+    startTurn(sessionId) {
+      const s = live.get(sessionId)
+      if (s) s.running = true
+      emit('api-session/status', sessionId, true)
+      emit('session/event', { id: sessionId }, { type: 'turn/start' })
+    },
+    preStep(sessionId) {
+      const fn = (handlers.get('agent/pre-step') ?? [])[0]
+      assert.ok(fn, 'agent/pre-step 未订阅')
+      let nextCalled = false
+      const next = async () => {
+        nextCalled = true
+        return { kind: 'enter', messages: [] }
+      }
+      return Promise.resolve(fn({ agent: { id: sessionId }, messages: [], turn: 1, step: 1 }, next)).then((result) => ({ result, nextCalled }))
+    },
+  }
+  return env
+}
+
+function freshStore() {
+  fs.rmSync(path.join(tmp, 'state.json'), { force: true })
+  fs.rmSync(path.join(tmp, 'config.json'), { force: true })
+  paths.saveConfig(paths.mergeConfig({
+    enabled: true, notifyEnabled: true, notifyTriggers: { done: true }, nearThreshold: 1,
+    preemptOnGreen: true, freezeWaiting: true, settleDelayMs: 200, avgDefaultSeconds: 60,
+    autoRecover: true, autoNewSessionOnOverflow: true, autoRecoverMaxAttempts: 3, autoRecoverDelayMs: 60,
+  }, null))
+}
+
+function makeService(env) {
+  const notes = []
+  const svc = createQueueService(env.ctx, { notifier: (cfg, kind, vars) => { notes.push({ kind, vars }); return Promise.resolve({ ok: true }) } })
+  return { svc, notes }
+}
+
+const results = []
+async function check(name, fn) {
+  try {
+    await fn()
+    results.push({ name, ok: true })
+    console.log('  ✓ ' + name)
+  } catch (error) {
+    results.push({ name, ok: false, error })
+    console.log('  ✗ ' + name + '\n      ' + String(error?.stack || error).split('\n').join('\n      '))
+  }
+}
+
+// ── 1. 纯模型 ───────────────────────────────────────────────────────────
+await check('模型：派号从 A001 递增、按上一个会话ID等待但不压过同档更早的号、绿通插到队首', async () => {
+  const s = model.createState()
+  const r1 = model.addTicket(s, { sessionId: 's1', summary: '任务一' })
+  assert.equal(r1.ticket, 'A001')
+  assert.equal(r1.position, 1)
+  const r2 = model.addTicket(s, { sessionId: 's2', summary: '任务二' })
+  assert.equal(r2.ticket, 'A002')
+  assert.equal(r2.position, 2)
+  const r3 = model.addTicket(s, { sessionId: 's3', summary: '等 s1 结束', afterSessionId: 's1' })
+  assert.equal(r3.ticket, 'A003')
+  assert.equal(r3.position, 3)
+  assert.deepEqual(s.waiting.map((t) => t.sessionId), ['s1', 's2', 's3'], '同档按票号排：A001→A002→A003，后取的号不越过同档先取的号')
+  const g = model.promoteGreen(s, { sessionId: 's4', summary: '急件' })
+  assert.equal(g.ok, true)
+  assert.equal(s.waiting[0].sessionId, 's4')
+  assert.equal(g.preemptTicket, null)
+  const again = model.addTicket(s, { sessionId: 's2' })
+  assert.equal(again.ok, false)
+  assert.equal(again.code, 'already')
+})
+
+await check('模型：normalizeState 恢复号码、seq 与去重', async () => {
+  const s = model.createState()
+  model.addTicket(s, { sessionId: 'a' })
+  model.addTicket(s, { sessionId: 'b' })
+  model.promoteGreen(s, { sessionId: 'c' })
+  const restored = model.normalizeState(JSON.parse(JSON.stringify(s)))
+  assert.equal(restored.seq, 3)
+  assert.deepEqual(restored.waiting.map((t) => t.ticket), ['A003', 'A001', 'A002'])
+})
+
+// ── 2. 串行叫号 ─────────────────────────────────────────────────────────
+await check('调度：A001 叫号 → 完成后才叫 A002 → 再叫 A003（按链条）', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {}, s2: {}, s3: {} })
+  const { svc, notes } = makeService(env)
+  try {
+    const r1 = await svc.join({ sessionId: 's1', summary: '任务一' })
+    assert.equal(r1.ok, true)
+    assert.equal(r1.ticket, 'A001')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, 'A001 叫号')
+    const p1 = env.calls.find((c) => c.type === 'prompt' && c.sessionId === 's1')
+    assert.match(p1.text, /A001/)
+    assert.match(p1.text, /任务一/)
+    assert.equal(p1.mode, 'queue')
+
+    const r2 = await svc.join({ sessionId: 's2', afterSessionId: 's1', summary: '任务二' })
+    assert.equal(r2.ticket, 'A002')
+    assert.equal(r2.position, 2)
+    assert.equal(r2.ahead, 1)
+    // 即将到号提醒：A002 前面只剩 1 个
+    assert.ok(notes.some((n) => n.kind === 'near' && n.vars.ticket === 'A002'), '应触发 near 提醒')
+    // 取号成功通知
+    assert.ok(notes.some((n) => n.kind === 'enqueued' && n.vars.ticket === 'A002'))
+    // 叫号通知
+    assert.ok(notes.some((n) => n.kind === 'called' && n.vars.ticket === 'A001'))
+
+    const r3 = await svc.join({ sessionId: 's3', afterSessionId: 's2', summary: '任务三' })
+    assert.equal(r3.ticket, 'A003')
+    assert.equal(r3.position, 3)
+    assert.ok(!env.calls.some((c) => c.type === 'prompt' && c.sessionId !== 's1'), 'A002/A003 不应被提前叫号')
+    await sleep(300)
+    assert.equal(env.calls.filter((c) => c.type === 'prompt').length, 1, '同一时刻只跑一个号')
+
+    env.finish('s1')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's2'), 2000, 'A002 叫号')
+    await sleep(150)
+    assert.ok(!env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's3'), 'A003 不应在 A002 完成前叫号')
+    assert.ok(notes.some((n) => n.kind === 'done' && n.vars.ticket === 'A001'), 'A001 完成应触发 done 通知')
+
+    env.finish('s2')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's3'), 2000, 'A003 叫号')
+    env.finish('s3')
+    await waitFor(() => svc.snapshot().totals.total === 0, 2000, '队列清空')
+  } finally {
+    svc.dispose()
+  }
+})
+
+// ── 3. 等待冻结 ─────────────────────────────────────────────────────────
+await check('冻结：等待中的会话被 pre-step 拒绝，运行中的不受影响', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {}, s2: {} })
+  const { svc } = makeService(env)
+  try {
+    await svc.join({ sessionId: 's1', summary: '先跑' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, 'A001 叫号')
+    // 模拟 s2 正在执行“登记排队”的那个回合（工具调用发生在回合中，registry 时 running=true）
+    env.live.get('s2').running = true
+    await svc.join({ sessionId: 's2', afterSessionId: 's1', summary: '等' })
+    // 登记回合还没结束：此时不冻结（让登记回合正常收尾）
+    let r = await env.preStep('s2')
+    assert.equal(r.nextCalled, true, '登记回合的 pre-step 不应被拒绝')
+    env.finish('s2')
+    await sleep(120)
+    r = await env.preStep('s2')
+    assert.equal(r.nextCalled, false)
+    assert.deepEqual(r.result, { kind: 'reject' })
+    r = await env.preStep('s1')
+    assert.equal(r.nextCalled, true, '运行中的会话不应被拒绝')
+    env.finish('s1')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's2'), 2000, 'A002 叫号')
+  } finally {
+    svc.dispose()
+  }
+})
+
+// ── 4. 绿通抢占与恢复 ───────────────────────────────────────────────────
+await check('绿通：抢占当前运行号（cancel+暂挂），绿通完成立即恢复被暂挂号，再继续后面的号', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {}, s2: {}, s3: {} })
+  const { svc, notes } = makeService(env)
+  try {
+    await svc.join({ sessionId: 's1', summary: '长任务' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, 'A001 叫号')
+    const r2 = await svc.join({ sessionId: 's2', afterSessionId: 's1', summary: '等长任务' })
+    assert.equal(r2.ticket, 'A002')
+
+    const g = await svc.green({ sessionId: 's3', summary: '急件' })
+    assert.equal(g.ok, true)
+    assert.equal(g.ticket, 'A003')
+    assert.equal(g.preemptTicket, 'A001')
+    assert.ok(env.calls.some((c) => c.type === 'cancel' && c.sessionId === 's1'), '应取消正在运行的 A001 当前回合')
+    assert.ok(notes.some((n) => n.kind === 'green' && n.vars.ticket === 'A003'))
+    assert.ok(notes.some((n) => n.kind === 'paused' && n.vars.ticket === 'A001' && n.vars.resume === false))
+
+    // A001 还没停下来（cancel 后仍需等它 settle）：此时不能叫 A003
+    env.live.get('s1').running = true
+    await sleep(200)
+    assert.ok(!env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's3'), '被抢占会话没停稳前不能叫绿通')
+
+    // A001 停稳（被 cancel 打断）→ 暂挂 → 叫 A003
+    env.finish('s1', 'aborted')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's3'), 2500, 'A003 绿通叫号')
+    const snap = svc.snapshot()
+    assert.equal(snap.rows[0].sessionId, 's3')
+    assert.equal(snap.rows[0].state, 'running')
+    assert.ok(snap.rows.some((r) => r.sessionId === 's1' && r.state === 'paused'), 'A001 应显示为暂挂')
+
+    // A003 完成 → 恢复 A001（paused 号）
+    env.finish('s3')
+    await waitFor(() => env.calls.filter((c) => c.type === 'prompt' && c.sessionId === 's1').length === 2, 2500, 'A001 恢复执行')
+    const resumeCall = env.calls.filter((c) => c.type === 'prompt' && c.sessionId === 's1')[1]
+    assert.match(resumeCall.text, /恢复/)
+    assert.ok(notes.some((n) => n.kind === 'paused' && n.vars.ticket === 'A001' && n.vars.resume === true))
+    await sleep(150)
+    assert.ok(!env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's2'), 'A002 还在后面')
+
+    // A001 恢复后完成 → A002
+    env.finish('s1')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's2'), 2500, 'A002 叫号')
+    env.finish('s2')
+    await waitFor(() => svc.snapshot().totals.total === 0, 2000, '队列清空')
+  } finally {
+    svc.dispose()
+  }
+})
+
+// ── 5. 外部门控 ─────────────────────────────────────────────────────────
+await check('门控：上一个会话不在队列里时，等它闲下来才叫号', async () => {
+  freshStore()
+  const env = makeEnv({ ext: { running: true }, s1: {} })
+  const { svc } = makeService(env)
+  try {
+    const r = await svc.join({ sessionId: 's1', afterSessionId: 'ext', summary: '等外部会话' })
+    assert.equal(r.ok, true)
+    assert.equal(r.gate, true)
+    await sleep(350)
+    assert.ok(!env.calls.some((c) => c.type === 'prompt'), '外部会话还在跑时不应叫号')
+    env.finish('ext')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2500, '外部会话结束后叫号')
+    env.finish('s1')
+  } finally {
+    svc.dispose()
+  }
+})
+
+// ── 6. 取消 ─────────────────────────────────────────────────────────────
+await check('取消：等待中的取消后队列前进；运行中的取消会取消回合', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {}, s2: {} })
+  const { svc } = makeService(env)
+  try {
+    await svc.join({ sessionId: 's1', summary: '一' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, 'A001 叫号')
+    const r2 = await svc.join({ sessionId: 's2', afterSessionId: 's1', summary: '二' })
+    const c1 = await svc.cancel({ sessionId: 's1' })
+    assert.equal(c1.ok, true)
+    assert.equal(c1.wasActive, true)
+    assert.ok(env.calls.some((c) => c.type === 'cancel' && c.sessionId === 's1'))
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's2'), 2500, '取消后 A002 叫号')
+    const c2 = await svc.cancel({ sessionId: 's2' })
+    assert.equal(c2.ok, true)
+    const c3 = await svc.cancel({ sessionId: 's2' })
+    assert.equal(c3.ok, false)
+    assert.equal(c3.code, 'not_found')
+  } finally {
+    svc.dispose()
+  }
+})
+
+// ── 7. 通知触发开关 ─────────────────────────────────────────────────────
+await check('通知：关闭 done 触发后不再发 done 通知；notifyEnabled=false 全静音', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {} })
+  const { svc, notes } = makeService(env)
+  try {
+    await svc.updateConfig({ notifyTriggers: { done: false } })
+    const before = notes.length
+    await svc.join({ sessionId: 's1', summary: '静音测试' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt'), 2000, '叫号')
+    env.finish('s1')
+    await waitFor(() => svc.snapshot().totals.total === 0, 2000, '完成')
+    assert.ok(!notes.slice(before).some((n) => n.kind === 'done'), 'done 通知应被关闭')
+    const afterDone = notes.length
+    await svc.updateConfig({ notifyEnabled: false })
+    await svc.join({ sessionId: 's1b', summary: '全静音' })
+    await sleep(50)
+    assert.equal(notes.length, afterDone, 'notifyEnabled=false 时不应再发任何通知')
+  } finally {
+    svc.dispose()
+  }
+})
+
+// ── 8. 持久化 ───────────────────────────────────────────────────────────
+await check('持久化：状态写入 state.json，重新加载后号码/队列/active 保留', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {}, s2: {} })
+  const first = makeService(env)
+  let r1
+  let r2
+  try {
+    r1 = await first.svc.join({ sessionId: 's1', summary: '持久一' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, 'A001 叫号')
+    r2 = await first.svc.join({ sessionId: 's2', afterSessionId: 's1', summary: '持久二' })
+    const raw = JSON.parse(fs.readFileSync(path.join(tmp, 'state.json'), 'utf8'))
+    assert.equal(raw.seq, 2)
+    assert.equal(raw.active.ticket, 'A001')
+    assert.equal(raw.waiting[0].ticket, 'A002')
+    const cfgRaw = JSON.parse(fs.readFileSync(path.join(tmp, 'config.json'), 'utf8'))
+    assert.equal(cfgRaw.settleDelayMs, 200)
+  } finally {
+    first.svc.dispose()
+  }
+  // 重启：重新 loadState/loadConfig
+  const second = makeService(env)
+  try {
+    const snap = second.svc.snapshot()
+    assert.equal(snap.totals.total, 2)
+    assert.equal(snap.rows[0].ticket, 'A001')
+    assert.equal(snap.rows[1].ticket, 'A002')
+    assert.equal(second.svc.getConfig().settleDelayMs, 200)
+  } finally {
+    second.svc.dispose()
+  }
+})
+
+// ── 9. 排号失败 ─────────────────────────────────────────────────────────
+await check('失败：叫号时会话不存在 → 记录 error、发 error 通知并跳过到下一个号', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {}, s2: {} })
+  const { svc, notes } = makeService(env)
+  try {
+    const r1 = await svc.join({ sessionId: 'ghost', summary: '幽灵会话' })
+    assert.equal(r1.ticket, 'A001')
+    await waitFor(() => notes.some((n) => n.kind === 'error' && n.vars.ticket === 'A001'), 2500, 'error 通知')
+    const r2 = await svc.join({ sessionId: 's2', summary: '正常任务' })
+    assert.equal(r2.ticket, 'A002')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's2'), 2500, 'A002 叫号')
+    const row = svc.snapshot().history.find((h) => h.ticket === 'A001')
+    assert.ok(row && row.outcome === 'error')
+    env.finish('s2')
+  } finally {
+    svc.dispose()
+  }
+})
+
+// ── 10. 自动续跑：中断分类 ─────────────────────────────────────────────
+await check('自动续跑：中断分类（完成/用户中止不算，错误/中断/环境关闭算，太长类＝overflow）', async () => {
+  const c = recovery.classifyTurnEnd
+  assert.equal(c({ kind: 'completed' }).interruption, false)
+  assert.equal(c({ kind: 'forked' }).interruption, false)
+  assert.equal(c({ kind: 'aborted', reason: { kind: 'user' } }).interruption, false)
+  assert.equal(c({ kind: 'interrupted' }).interruption, true)
+  assert.equal(c({ kind: 'blocked' }).interruption, true)
+  assert.equal(c({ kind: 'aborted', reason: { kind: 'disposed' } }).interruption, true)
+  const err = c({ kind: 'error', error: { code: 'E_RATE_LIMIT', message: '429 rate limit' } })
+  assert.equal(err.interruption, true)
+  assert.equal(err.overflow, false)
+  const ov = c({ kind: 'error', error: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'prompt is too long' } })
+  assert.equal(ov.interruption, true)
+  assert.equal(ov.overflow, true)
+  const ov2 = c({ kind: 'error', error: { code: 'HTTP_400', message: 'This model\'s maximum context length is 131072 tokens' } })
+  assert.equal(ov2.overflow, true)
+  const mt = c({ kind: 'max-tokens' })
+  assert.equal(mt.interruption, true)
+  assert.equal(mt.overflow, true)
+  // 摘要与提示词
+  const sum = recovery.summarizeMessages([
+    { role: 'user', content: '帮我写一个排序函数并补测试' },
+    { role: 'assistant', content: [{ type: 'text', text: '已完成排序函数，测试还没写' }] },
+  ], { maxTask: 500, maxProgress: 500 })
+  assert.ok(sum.task.includes('帮我写一个排序函数'))
+  assert.ok(sum.progress.includes('测试还没写'))
+  const p = recovery.continuationPrompt({ ticket: 'A009', continuation: { fromSessionId: 'old-1', reason: ov.label, task: sum.task, progress: sum.progress } })
+  assert.ok(p.includes('新会话续跑') && p.includes('old-1') && p.includes('测试还没写') && p.includes('A009'))
+  const r = recovery.autoResumePrompt({ ticket: 'A010', summary: '写排序函数', interruptLabel: err.label })
+  assert.ok(r.includes('自动续跑') && r.includes('A010') && r.includes('E_RATE_LIMIT') && r.includes('写排序函数'))
+})
+
+// ── 11. 模型：重启恢复保留续跑字段、单一 A 号段不换号 ───────────────────
+await check('模型：重启恢复保留 autoResume/continuation/interruptLabel，A 号单一序列不重排', async () => {
+  const st = model.normalizeState({
+    version: 1, seq: 7, waiting: [{
+      ticket: 'A007', sessionId: 's7', autoResume: true, interruptLabel: '被中断',
+      continuation: { fromSessionId: 'old', reason: '上下文太长（超出上下文窗口）', task: 't', progress: 'p' },
+    }],
+  })
+  assert.equal(st.waiting[0].ticket, 'A007')
+  assert.equal(st.waiting[0].autoResume, true)
+  assert.equal(st.waiting[0].interruptLabel, '被中断')
+  assert.deepEqual(st.waiting[0].continuation, { fromSessionId: 'old', reason: '上下文太长（超出上下文窗口）', task: 't', progress: 'p' })
+  const st2 = model.normalizeState({ version: 1, seq: 5, active: { ticket: 'A005', sessionId: 'x', status: 'running' }, waiting: [] })
+  assert.equal(st2.active.ticket, 'A005')
+  assert.equal(st2.seq, 5)
+})
+
+// ── 12. 占号：在跑的会话先占号 ──────────────────────────────────────────
+await check('占号：没挂号的正在运行会话先占到 A001，新排队会话取 A002 且只排自己', async () => {
+  freshStore()
+  const env = makeEnv({ s1: { running: true }, s2: {} })
+  const { svc } = makeService(env)
+  try {
+    const r = await svc.join({ sessionId: 's2', summary: '后到' })
+    assert.equal(r.ticket, 'A002')
+    const st = svc.getState()
+    assert.equal(st.reserved[0].ticket, 'A001')
+    assert.equal(st.reserved[0].sessionId, 's1')
+    assert.equal(st.waiting[0].ticket, 'A002')
+    assert.equal(st.waiting.length, 1)
+    env.finish('s1')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's2' && c.text.includes('A002')), 2500, 'A002 叫号')
+  } finally {
+    svc.dispose()
+  }
+})
+
+// ── 13. 重新挂号 ────────────────────────────────────────────────────────
+await check('重新挂号：作废原号重新取号排到队尾，原回合结束后按新号再叫号', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {}, s2: {} })
+  const { svc } = makeService(env)
+  try {
+    await svc.join({ sessionId: 's1', summary: '任务一' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, 'A001 叫号')
+    await svc.join({ sessionId: 's2', summary: '任务二' })
+    const r = await svc.reenroll({ sessionId: 's1', summary: '任务一（重挂）' })
+    assert.equal(r.ok, true)
+    assert.equal(r.oldTicket, 'A001')
+    assert.equal(r.wasActive, true)
+    assert.equal(r.ticket, 'A003')
+    assert.equal(svc.getState().active, null)
+    assert.deepEqual(svc.getState().waiting.map((w) => w.ticket), ['A002', 'A003'])
+    env.finish('s1')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's2' && c.text.includes('A002')), 2500, 'A002 叫号')
+    env.finish('s2')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1' && c.text.includes('A003')), 2500, 'A003 叫号')
+    const snap = svc.snapshot()
+    assert.ok(snap.rows.some((x) => x.ticket === 'A003' && x.sessionId === 's1'))
+    env.finish('s1')
+  } finally {
+    svc.dispose()
+  }
+})
+
+// ── 14. 自动续跑：运行中会话出错 ────────────────────────────────────────
+await check('自动续跑：运行中的号出错中断 → 记 error 进历史、原会话自动重新挂号续跑', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {} })
+  const { svc, notes } = makeService(env)
+  try {
+    await svc.join({ sessionId: 's1', summary: '任务一' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, 'A001 叫号')
+    env.startTurn('s1')
+    env.finish('s1', { kind: 'error', error: { code: 'E_RATE_LIMIT', message: '429 rate limit' } })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1' && c.text.includes('自动续跑')), 3000, '自动续跑叫号')
+    const st = svc.getState()
+    assert.equal(st.active.ticket, 'A002')
+    assert.equal(st.active.autoResume, true)
+    assert.equal(st.active.sessionId, 's1')
+    assert.ok(st.history.some((h) => h.ticket === 'A001' && h.outcome === 'error'))
+    assert.ok(notes.some((n) => n.kind === 'enqueued' && n.vars.ticket === 'A002'))
+    env.finish('s1')
+    await waitFor(() => svc.getState().active === null && svc.getState().waiting.length === 0, 2500, '完成后清空')
+  } finally {
+    svc.dispose()
+  }
+})
+
+// ── 15. 自动续跑：达到次数上限后放弃 ────────────────────────────────────
+await check('自动续跑：同一任务链达到 autoRecoverMaxAttempts 次后不再续跑（放弃并把当前号记为 error）', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {} })
+  const { svc } = makeService(env)
+  try {
+    const promptCount = () => env.calls.filter((c) => c.type === 'prompt' && c.sessionId === 's1').length
+    env.startTurn('s1')
+    env.finish('s1', { kind: 'interrupted' })
+    for (let i = 1; i <= 3; i += 1) {
+      await waitFor(() => promptCount() >= i, 3000, `第 ${i} 次自动续跑叫号`)
+      const st = svc.getState()
+      assert.equal(st.active.ticket, `A00${i}`)
+      env.finish('s1', { kind: 'interrupted' })
+      await sleep(120)
+    }
+    await sleep(500)
+    assert.equal(promptCount(), 3, '第 4 次不应再叫号')
+    const st = svc.getState()
+    assert.equal(st.active, null)
+    assert.equal(st.waiting.length, 0)
+    assert.equal(st.seq, 3)
+    assert.ok(st.history.some((h) => h.ticket === 'A003' && h.outcome === 'error' && String(h.error).includes('上限')))
+  } finally {
+    svc.dispose()
+  }
+})
+
+// ── 16. 自动续跑：上下文/输出太长 → 原工作区新建会话接替 ────────────────
+await check('自动续跑：上下文过长中断 → 在原工作区/同 preset 新建会话接替并挂队，叫号带原任务与进展', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {} })
+  const created = []
+  const setups = []
+  env.ctx.sessions = {
+    get: (id) => {
+      if (id !== 's1') return undefined
+      return {
+        header: { cwd: '/workspace/work', agentPreset: 'preset-a' },
+        deriveMessages: () => [
+          { role: 'user', content: '帮我写一个排序函数并补测试' },
+          { role: 'assistant', content: [{ type: 'text', text: '已完成前半部分，测试待补' }] },
+        ],
+      }
+    },
+  }
+  env.ctx.agentPresets = {
+    presetForSession: () => 'preset-a',
+    resolve: async (id) => ({ id: id ?? 'default' }),
+    mount: async (agentCtx, id) => { setups.push(id) },
+  }
+  env.ctx.agents.create = async (options) => {
+    created.push(options)
+    const id = 'new-1'
+    env.live.set(id, { live: true, running: false, queue: [], pendingInput: [] })
+    return { agent: { id }, dispose: async () => {} }
+  }
+  const { svc, notes } = makeService(env)
+  try {
+    env.startTurn('s1')
+    env.finish('s1', { kind: 'error', error: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'prompt is too long' } })
+    await waitFor(() => created.length === 1, 3000, '新建续跑会话')
+    const options = created[0]
+    assert.equal(options.meta.cwd, '/workspace/work')
+    assert.equal(options.meta.agentPreset, 'preset-a')
+    assert.equal(typeof options.setup, 'function')
+    await options.setup({})
+    assert.deepEqual(setups, ['preset-a'])
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'new-1' && c.text.includes('新会话续跑')), 3000, '新会话叫号')
+    const call = env.calls.find((c) => c.type === 'prompt' && c.sessionId === 'new-1')
+    assert.ok(call.text.includes('帮我写一个排序函数并补测试'))
+    assert.ok(call.text.includes('测试待补'))
+    assert.ok(call.text.includes('s1'))
+    const st = svc.getState()
+    assert.equal(st.active.ticket, 'A001')
+    assert.equal(st.active.sessionId, 'new-1')
+    assert.equal(st.active.continuation.fromSessionId, 's1')
+    assert.ok(notes.some((n) => n.kind === 'enqueued' && n.vars.ticket === 'A001'))
+    assert.equal(env.calls.filter((c) => c.type === 'prompt' && c.sessionId === 's1').length, 0, '旧会话不应再被叫号')
+    env.finish('new-1')
+    await waitFor(() => svc.getState().active === null && svc.getState().waiting.length === 0, 2500, '新会话完成后清空')
+  } finally {
+    svc.dispose()
+  }
+})
+
+// ── 17. 用户手动中止不触发自动续跑 ──────────────────────────────────────
+await check('自动续跑：用户手动中止（aborted.user）不触发自动续跑，正常记完成', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {}, s2: {} })
+  const { svc } = makeService(env)
+  try {
+    await svc.join({ sessionId: 's1', summary: '任务一' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, 'A001 叫号')
+    env.startTurn('s1')
+    env.finish('s1', { kind: 'aborted', reason: { kind: 'user' } })
+    await sleep(900)
+    const st = svc.getState()
+    assert.equal(st.active, null)
+    assert.equal(st.waiting.length, 0)
+    assert.ok(st.history.some((h) => h.ticket === 'A001' && h.outcome === 'completed'))
+    assert.equal(env.calls.filter((c) => c.type === 'prompt').length, 1, '不应自动重新叫号')
+  } finally {
+    svc.dispose()
+  }
+})
+
+// ── 18. 急诊绿通：在正在运行的会话里发起（线上“暂无运行中的号”停摆回归） ──
+await check('急诊绿通：在正在运行的会话里发起 → 被抢占号立刻暂挂，绿通号直接登记为正在运行，不等当前会话结束', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {}, s2: {}, s3: {} })
+  // 模拟真实 cancel：被抢占会话收到取消后不会瞬时就绪（还在收尾）
+  env.ctx.sessionController.cancel = ({ sessionId }) => {
+    env.calls.push({ type: 'cancel', sessionId })
+    return {}
+  }
+  const { svc, notes } = makeService(env)
+  try {
+    // A001 = s1 正常运行
+    await svc.join({ sessionId: 's1', summary: '长任务一' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, 'A001 叫号')
+    env.startTurn('s1')
+    // 本会话 s2 正在运行（用户正在对话），它挂号 → A002 等待
+    env.live.get('s2').running = true
+    await svc.join({ sessionId: 's2', summary: '急诊会话' })
+    await svc.join({ sessionId: 's3', summary: '普通排队' })
+    assert.equal(svc.getState().active.ticket, 'A001')
+
+    // 本会话发起绿通
+    const r = await svc.green({ sessionId: 's2' })
+    assert.equal(r.ok, true)
+    assert.equal(r.ticket, 'A002')
+    await waitFor(() => {
+      const st = svc.getState()
+      return st.active?.ticket === 'A002' && st.active?.status === 'running'
+    }, 3000, '绿通号直接成为运行中')
+    const raw = svc.getState()
+    const snap = model.snapshot(raw)
+    assert.equal(raw.active.sessionId, 's2')
+    assert.equal(snap.totals.active, 1, '“正在叫号”必须显示有运行中的号，不能是 0')
+    const parked = snap.rows.find((t) => t.ticket === 'A001')
+    assert.ok(parked, '被抢占的 A001 应立刻暂挂到等待队列')
+    assert.equal(parked.state, 'paused')
+    assert.equal(parked.position, 2, '排在第 1 位绿通之后')
+    assert.equal(raw.waiting[0].ticket, 'A001', '绿通出队后，被暂挂号排在最前')
+    assert.equal(raw.waiting[1].ticket, 'A003', '普通号 A003 仍在等待')
+    assert.equal(env.calls.filter((c) => c.type === 'prompt' && c.sessionId === 's2').length, 0, '已在运行的绿通会话不应再被 prompt 唤醒')
+    assert.ok(env.calls.some((c) => c.type === 'cancel' && c.sessionId === 's1'), '应取消被抢占的 A001')
+    assert.ok(notes.some((n) => n.kind === 'called' && n.vars.ticket === 'A002'))
+
+    // 被抢占的 s1 随后收尾结束；绿通 s2 结束后，A001 应带“恢复”文案被叫回
+    env.finish('s1', { kind: 'aborted', reason: { kind: 'user' } })
+    env.finish('s2')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1' && c.text.includes('恢复')), 3000, 'A001 恢复叫号')
+    const st2 = svc.getState()
+    assert.equal(st2.active.ticket, 'A001')
+    assert.equal(st2.active.resumedFromPause, true)
+  } finally {
+    svc.dispose()
+  }
+})
+
+// ── 19. 过零点号码重置 ──────────────────────────────────────────────────
+await check('模型：过零点号码重置 —— active 恒为 A001、其余按原顺序重排，seq 归到在队总数', async () => {
+  const day1 = new Date(2026, 11, 27, 23, 55, 0).getTime()
+  const day2 = new Date(2026, 11, 28, 0, 0, 1).getTime()
+  const s = model.createState()
+  s.ticketDay = model.dayKey(day1)
+  model.addTicket(s, { sessionId: 's1', now: day1 })
+  model.addTicket(s, { sessionId: 's2', now: day1 })
+  model.addTicket(s, { sessionId: 's3', now: day1 })
+  model.addTicket(s, { sessionId: 's4', now: day1 })
+  model.takeNextAsActive(s, day1)
+  model.promoteGreen(s, { sessionId: 's4', now: day1 })
+  model.reserveTicket(s, { sessionId: 's5', now: day1 })
+  assert.equal(s.active.ticket, 'A001')
+  assert.deepEqual(s.waiting.map((t) => t.ticket), ['A004', 'A002', 'A003'])
+  assert.equal(s.reserved[0].ticket, 'A005')
+  assert.equal(s.seq, 5)
+
+  // 同一天内调用：幂等，返回 null
+  assert.equal(model.resetTicketsForNewDay(s, day1), null)
+
+  // 跨到次日：只换号码不换顺序
+  const reset = model.resetTicketsForNewDay(s, day2)
+  assert.ok(reset)
+  assert.equal(reset.day, '2026-12-28')
+  assert.equal(reset.previousDay, '2026-12-27')
+  assert.equal(reset.assigned, 5)
+  assert.equal(s.active.sessionId, 's1')
+  assert.equal(s.active.ticket, 'A001')
+  // 顺序：active → 占号（当前正在外部运行的会话）→ 等待数组；只换号不换位
+  assert.deepEqual(s.waiting.map((t) => [t.sessionId, t.ticket]), [['s4', 'A003'], ['s2', 'A004'], ['s3', 'A005']])
+  assert.deepEqual(s.reserved.map((r) => [r.sessionId, r.ticket]), [['s5', 'A002']])
+  assert.equal(s.seq, 5)
+  // 次日在队尾新取的号接着递增
+  const r6 = model.addTicket(s, { sessionId: 's6', now: day2 })
+  assert.equal(r6.ticket, 'A006')
+  // 同一天再次调用不重排
+  assert.equal(model.resetTicketsForNewDay(s, day2), null)
+
+  // 队列空着跨日：seq 归零，新号从 A001 开始
+  const empty = model.createState()
+  empty.ticketDay = model.dayKey(day1)
+  empty.seq = 88
+  const resetEmpty = model.resetTicketsForNewDay(empty, day2)
+  assert.equal(resetEmpty.assigned, 0)
+  assert.equal(empty.seq, 0)
+  assert.equal(model.addTicket(empty, { sessionId: 'n1', now: day2 }).ticket, 'A001')
+
+  // 老状态没有 ticketDay：normalize 按「今天」补齐，不立刻重排
+  const legacy = model.createState()
+  legacy.seq = 3
+  legacy.waiting.push({ ticket: 'A002', sessionId: 'x', summary: '', priority: 'normal', enqueuedAt: day1, afterSessionId: null, gate: false, freezeArmed: false })
+  const normalized = model.normalizeState(JSON.parse(JSON.stringify(legacy)), day2)
+  assert.equal(normalized.ticketDay, model.dayKey(day2))
+  assert.equal(normalized.waiting[0].ticket, 'A002')
+})
+
+await check('模型：号码重置后 aheadCount / 展示顺序仍按新号连续', async () => {
+  const day1 = new Date(2026, 11, 27, 23, 50, 0).getTime()
+  const day2 = new Date(2026, 11, 28, 0, 0, 5).getTime()
+  const s = model.createState()
+  s.ticketDay = model.dayKey(day1)
+  model.addTicket(s, { sessionId: 's1', now: day1 })
+  model.addTicket(s, { sessionId: 's2', now: day1 })
+  model.addTicket(s, { sessionId: 's3', now: day1 })
+  model.takeNextAsActive(s, day1)
+  model.promoteGreen(s, { sessionId: 's3', now: day1 })
+  model.resetTicketsForNewDay(s, day2)
+  assert.deepEqual(s.waiting.map((t) => t.ticket), ['A002', 'A003'])
+  assert.equal(model.aheadCount(s, 'A002'), 1)
+  assert.equal(model.aheadCount(s, 'A003'), 2)
+  const snap = model.snapshot(s, day2)
+  assert.deepEqual(snap.rows.map((r) => [r.ticket, r.position]), [['A001', 1], ['A002', 2], ['A003', 3]])
+})
+
+await check('调度：服务跨日自动重置 —— 运行中的号 A001、排队顺序不变，新取的号接着排', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {}, s2: {}, s3: {}, s4: {} })
+  const { svc } = makeService(env)
+  try {
+    await svc.join({ sessionId: 's1', summary: '长任务一' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, 'A001 叫号')
+    await svc.join({ sessionId: 's2', summary: '排队二' })
+    const r3 = await svc.join({ sessionId: 's3', summary: '排队三' })
+    assert.equal(r3.ticket, 'A003')
+    // 取消中间的 A002，制造号码空档（旧号码 A001 / A003）
+    const c = await svc.cancel({ sessionId: 's2' })
+    assert.equal(c.ok, true)
+    assert.equal(svc.getState().active.ticket, 'A001')
+    assert.deepEqual(svc.getState().waiting.map((t) => [t.sessionId, t.ticket]), [['s3', 'A003']])
+    // 模拟时间跨到新的一天：下一次调度入口会触发重置
+    svc.getState().ticketDay = '2026-12-27'
+    await svc.evaluate()
+    const st = svc.getState()
+    assert.equal(st.ticketDay, model.dayKey(Date.now()))
+    assert.equal(st.active.sessionId, 's1')
+    assert.equal(st.active.ticket, 'A001')
+    assert.deepEqual(st.waiting.map((t) => [t.sessionId, t.ticket]), [['s3', 'A002']])
+    assert.equal(st.seq, 2)
+    // 在队尾新取号：A003（接着总数递增，不跳号，空档被抹平）
+    const r4 = await svc.join({ sessionId: 's4', summary: '新的一天' })
+    assert.equal(r4.ticket, 'A003')
+    // 重置后的新号码在叫号文案里生效
+    env.finish('s1')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's3' && c.text.includes('A002')), 3000, '绿通 A002 叫号')
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('调度：队列清空后跨日，新取的号从 A001 重新开始（不再无限累加）', async () => {
+  freshStore()
+  const env = makeEnv({ a: {}, b: {}, c: {} })
+  const { svc } = makeService(env)
+  try {
+    await svc.join({ sessionId: 'a', summary: '旧号一' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'a'), 2000, 'A001 叫号')
+    env.finish('a')
+    await waitFor(() => svc.getState().active === null && svc.getState().waiting.length === 0, 2500, '队列清空')
+    assert.equal(svc.getState().seq, 1)
+    svc.getState().ticketDay = '2026-12-27'
+    const r = await svc.join({ sessionId: 'b', summary: '新的一天一号' })
+    assert.equal(r.ticket, 'A001')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'b'), 2000, '新一天 A001 叫号')
+  } finally {
+    svc.dispose()
+  }
+})
+
+// ── 20. 重启就绪门禁 / 叫号失败回滚重试 ────────────────────────────────
+await check('重启就绪：sessionController 未注册时不叫号、不标 error、清空队列；注册后原号正常叫号', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {} })
+  const saved = env.ctx.sessionController
+  env.ctx.sessionController = undefined
+  const { svc, notes } = makeService(env)
+  try {
+    const r = await svc.join({ sessionId: 's1', summary: '重启后要续上的任务' })
+    assert.equal(r.ok, true)
+    await sleep(400)
+    const st = svc.getState()
+    assert.equal(st.active, null, '运行时未就绪，不应把票取出当 active')
+    assert.equal(st.waiting.length, 1)
+    assert.equal(st.waiting[0].ticket, 'A001')
+    assert.equal(st.history.length, 0, '不应产生 error 历史')
+    assert.equal(env.calls.filter((c) => c.type === 'prompt').length, 0, '未就绪时不应投递 prompt')
+    assert.ok(!notes.some((n) => n.kind === 'error'), '不应发 error 通知')
+    // 运行时注册完成
+    env.ctx.sessionController = saved
+    await svc.evaluate()
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, '就绪后叫号')
+    const st2 = svc.getState()
+    assert.equal(st2.active.ticket, 'A001')
+    assert.equal(st2.active.sessionId, 's1')
+    assert.equal(st2.history.length, 0)
+    assert.ok(notes.some((n) => n.kind === 'called' && n.vars.ticket === 'A001'))
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('重启就绪：prompt 暂不可用（未被接受）→ 票原号回滚到队首不记 error，退避重试成功后正常叫号', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {}, s2: {} })
+  const origPrompt = env.ctx.sessionController.prompt
+  let promptAttempts = 0
+  env.ctx.sessionController.prompt = async (req) => {
+    promptAttempts += 1
+    if (promptAttempts === 1) {
+      env.calls.push({ type: 'prompt', sessionId: req.sessionId })
+      return { accepted: false }
+    }
+    return origPrompt.call(env.ctx.sessionController, req)
+  }
+  const { svc, notes } = makeService(env)
+  try {
+    await svc.join({ sessionId: 's1', summary: '任务一' })
+    await waitFor(() => promptAttempts >= 1, 2000, '第一次叫号尝试')
+    const mid = svc.getState()
+    assert.equal(mid.active, null, '投递失败的票应回滚等待队列')
+    assert.equal(mid.waiting.length, 1)
+    assert.equal(mid.waiting[0].ticket, 'A001')
+    assert.equal(mid.waiting[0].paused, undefined, '原本未暂挂的回滚后也不应被标暂挂')
+    assert.equal(mid.history.length, 0, '暂不可用不应记 error')
+    assert.ok(!notes.some((n) => n.kind === 'error'), '暂不可用不应发 error 通知')
+    // 重试成功（退避 1.5s）
+    await waitFor(() => promptAttempts >= 2 && svc.getState().active?.sessionId === 's1', 4000, '退避重试成功')
+    assert.equal(svc.getState().active.ticket, 'A001')
+    assert.equal(svc.getState().history.length, 0)
+    assert.ok(notes.some((n) => n.kind === 'called' && n.vars.ticket === 'A001'))
+    env.finish('s1')
+    await waitFor(() => svc.getState().active === null && svc.getState().waiting.length === 0, 2500, '正常收尾')
+    assert.ok(svc.getState().history.some((h) => h.ticket === 'A001' && h.outcome === 'completed'))
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('重启就绪：暂挂（重启续跑）的票叫号失败回滚时保留暂挂原因与原号', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {} })
+  const origPrompt = env.ctx.sessionController.prompt
+  let attempts = 0
+  env.ctx.sessionController.prompt = async (req) => {
+    attempts += 1
+    if (attempts === 1) throw new Error('sessionController.prompt 不可用')
+    return origPrompt.call(env.ctx.sessionController, req)
+  }
+  // 预置：重启后 s1 是「暂挂 · 重启续跑」的队首票
+  paths.saveState({
+    version: 1, seq: 7, ticketDay: model.dayKey(Date.now()),
+    active: null,
+    waiting: [{ ticket: 'A007', sessionId: 's1', summary: '重启前的任务', priority: 'normal', enqueuedAt: Date.now(), afterSessionId: null, gate: false, freezeArmed: true, paused: true, pausedAt: Date.now(), pausedReason: 'restart' }],
+    reserved: [], history: [],
+  })
+  const { svc } = makeService(env)
+  try {
+    await waitFor(() => attempts >= 1 && svc.getState().waiting.length === 1 && svc.getState().active === null, 2500, '第一次失败并回滚')
+    const w = svc.getState().waiting[0]
+    assert.equal(w.ticket, 'A007')
+    assert.equal(w.paused, true)
+    assert.equal(w.pausedReason, 'restart')
+    assert.equal(w.freezeArmed, true)
+    await waitFor(() => attempts >= 2 && svc.getState().active?.sessionId === 's1', 4000, '重试成功')
+    const call = env.calls.find((c) => c.type === 'prompt' && c.sessionId === 's1' && c.text?.includes('重启续跑'))
+    assert.ok(call, '恢复后仍应是「重启续跑」文案')
+    assert.ok(call.text.includes('A007'))
+  } finally {
+    svc.dispose()
+  }
+})
+
+// ── 21. bili 超窗 422 识别 + 队列提示词过滤 ─────────────────────────────
+const biliOversizeError = {
+  code: 'PI_AI_ERROR',
+  message: '422: ' + JSON.stringify({
+    type: 'server_error',
+    code: 'bili_gate_oversize_refusal_fallback',
+    message: 'billion-context refused this request locally: the bili proxy did not come up (spawn failed or is still starting past the wait budget), so this body would go to the provider uncompressed — but its core text alone (est ~1,353,791 tok; 1,353,791 tok optimistic floor, which already exceeds the window on its own) exceeds the model context window (1,000,000); the provider rejects it and every retry re-sends the same oversized history, so the turn cannot succeed while the proxy stays down (#4516/#5613). bili keeps retrying the proxy automatically — retry shortly; if this conversation has outgrown the window, start a fresh session.',
+    retryable: true,
+  }),
+}
+
+await check('自动续跑：bili 超窗 422（code=PI_AI_ERROR）识别为上下文太长 → 新建会话，真实任务不被队列提示词顶掉', async () => {
+  const cls = recovery.classifyTurnEnd({ kind: 'error', error: biliOversizeError })
+  assert.equal(cls.interruption, true)
+  assert.equal(cls.overflow, true)
+  assert.match(cls.label, /上下文太长/)
+  // 旧正则漏掉的写法：the model context window（无 's）
+  assert.equal(recovery.isContextOverflowFailure({ code: 'PI_AI_ERROR', message: 'request exceeds the model context window (1,000,000)' }), true)
+  // 普通网络错误不应误判为 overflow
+  assert.equal(recovery.isContextOverflowFailure({ code: 'PI_AI_ERROR', message: 'fetch failed: socket hang up' }), false)
+  assert.equal(recovery.isContextOverflowFailure({ code: 'PI_AI_ERROR', message: '502 bad gateway' }), false)
+
+  freshStore()
+  const env = makeEnv({ s1: {} })
+  const created = []
+  env.ctx.sessions = {
+    get: (id) => {
+      if (id !== 's1') return undefined
+      return {
+        header: { cwd: '/workspace/work2', agentPreset: 'preset-b' },
+        deriveMessages: () => [
+          { role: 'user', content: '帮我把挂号系统的问题修好' },
+          { role: 'assistant', content: [{ type: 'text', text: '已经改了一半，还差回归测试' }] },
+          { role: 'user', content: '【排号叫号 · 自动续跑】A015 号。本会话上一次运行因「出错」没有完成\n任务：自动续跑：旧的自动摘要' },
+          { role: 'user', content: '过零点后号码要重置，按原顺序排\n<system-reminder>\nTime sampled: 2026-12-28\n</system-reminder>' },
+        ],
+      }
+    },
+  }
+  env.ctx.agentPresets = {
+    presetForSession: () => 'preset-b',
+    resolve: async (id) => ({ id: id ?? 'default' }),
+    mount: async () => {},
+  }
+  env.ctx.agents.create = async (options) => {
+    created.push(options)
+    env.live.set('new-bili', { live: true, running: false, queue: [], pendingInput: [] })
+    return { agent: { id: 'new-bili' }, dispose: async () => {} }
+  }
+  const { svc } = makeService(env)
+  try {
+    env.startTurn('s1')
+    env.finish('s1', { kind: 'error', error: biliOversizeError })
+    await waitFor(() => created.length === 1, 3000, 'bili 超窗后新建续跑会话')
+    assert.equal(created[0].meta.cwd, '/workspace/work2', '必须在原工作区新建')
+    assert.equal(created[0].meta.agentPreset, 'preset-b')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'new-bili'), 3000, '新会话叫号')
+    const call = env.calls.find((c) => c.type === 'prompt' && c.sessionId === 'new-bili')
+    assert.ok(call.text.includes('帮我把挂号系统的问题修好'), '应带真实任务')
+    assert.ok(call.text.includes('过零点后号码要重置'), '应带最近一条真实用户消息')
+    assert.ok(call.text.includes('还差回归测试'), '应带最后进展')
+    assert.ok(!call.text.includes('旧的自动摘要'), '不应把队列自己发的【排号叫号】提示词当任务')
+    assert.ok(!call.text.includes('Time sampled'), '应剥掉 system-reminder 块')
+    assert.ok(!call.text.includes('自动续跑】A015'), '不应把旧叫号文案带进新任务')
+    assert.equal(env.calls.filter((c) => c.type === 'prompt' && c.sessionId === 's1').length, 0, '旧会话不再被叫号')
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('续跑摘要：多条真实用户消息按时间顺序保留，跳过队列提示词与 system-reminder，超长截断不丢最近一条', async () => {
+  const messages = [
+    { role: 'user', content: '第一件事：修挂号面板' },
+    { role: 'assistant', content: '进展一' },
+    { role: 'user', content: '【排号叫号 · 到号】A001 号请开始。\n任务：xxx' },
+    { role: 'user', content: '第二件事：加过零点重置\n<system-reminder>noise</system-reminder>' },
+    { role: 'user', content: '【排号叫号 · 新会话续跑】A003 号。\n原任务：xxx' },
+    { role: 'assistant', content: [{ type: 'text', text: '最后进展二' }] },
+    { role: 'user', content: 'The Harness was restarted while you were working in this session.' },
+  ]
+  const sum = recovery.summarizeMessages(messages, { maxTask: 1000, maxProgress: 1000 })
+  assert.ok(sum.task.includes('第一件事：修挂号面板'))
+  assert.ok(sum.task.includes('第二件事：加过零点重置'))
+  assert.ok(sum.task.indexOf('第一件事') < sum.task.indexOf('第二件事'), '按时间顺序保留')
+  assert.ok(!sum.task.includes('【排号叫号'))
+  assert.ok(!sum.task.includes('system-reminder'))
+  assert.ok(!sum.task.includes('noise'))
+  assert.ok(!sum.task.includes('The Harness was restarted'))
+  assert.equal(sum.progress, '最后进展二')
+  // 全是被过滤的自动消息：task 为空（交给续跑提示词里的兜底文案）
+  const onlyAuto = recovery.summarizeMessages([{ role: 'user', content: '【排号叫号 · 自动续跑】A015 号。' }])
+  assert.equal(onlyAuto.task, '')
+  // maxProgress=0：不提炼进展
+  assert.equal(recovery.summarizeMessages(messages, { maxTask: 160, maxProgress: 0 }).progress, '')
+})
+
+await check('续跑摘要：过滤子智能体/后台任务/定时提醒通知；旧版被污染的交接在叫号时兜底清洗', async () => {
+  const messages = [
+    { role: 'user', content: '帮我把挂号插件 0.5.0 收尾' },
+    { role: 'assistant', content: '已完成 0.5.0 备份，下一步重启核对' },
+    { role: 'user', content: '[SCHEDULE REMINDER] This is a scheduled message from the user schedule_id_json: "schedule-1" reminder_prompt_json: "本会话刚才因为 DSH 重启被中断了。"' },
+    { role: 'user', content: 'background job pwsh-abc123 (pwsh: Get-ChildItem ...) finished [status: completed, exit code: 0]. Output: ...' },
+    { role: 'user', content: 'Background subagent busy-ui finished and will do no further work unless you send it more. Its closing message: 已完成，结论先行：...' },
+    { role: 'user', content: 'Agent verifier-933 sent a message: verifier-933 进度（候选 Release）' },
+    { role: 'user', content: '<skill_content name="rust-porting"> skill body </skill_content>' },
+  ]
+  const sum = recovery.summarizeMessages(messages)
+  assert.equal(sum.task, '帮我把挂号插件 0.5.0 收尾')
+  assert.ok(!sum.task.includes('SCHEDULE REMINDER'))
+  assert.ok(!sum.task.includes('Background subagent'))
+  assert.ok(!sum.task.includes('background job'))
+  assert.ok(!sum.task.includes('Agent verifier'))
+  assert.ok(!sum.task.includes('skill_content'))
+  assert.equal(sum.progress, '已完成 0.5.0 备份，下一步重启核对')
+  // 旧版本已把自动通知写进 continuation.task 的历史票：叫号时兜底清空，不把 busy-ui 的报告当原任务
+  const polluted = recovery.continuationPrompt({
+    ticket: 'A012',
+    continuation: {
+      fromSessionId: 'session-old',
+      reason: '上下文太长（超出上下文窗口）',
+      task: 'Background subagent busy-ui finished and will do no further work unless you send it more. Its closing message: 已完成 busy-workspace 修复',
+      progress: '代码检查、39 项队列回归已通过，下一步重启 DSH 加载新版插件',
+    },
+  })
+  assert.ok(!polluted.includes('Background subagent'))
+  assert.ok(!polluted.includes('busy-workspace'))
+  assert.ok(polluted.includes('没有提取到任务文本'))
+  assert.ok(polluted.includes('下一步重启 DSH 加载新版插件'))
+})
+
+// ── 22. 优先插队（中间优先级） ─────────────────────────────────────────
+await check('模型：三档优先级排序，promotePriority 保留原号并把等待号提到优先档最前', async () => {
+  const s = model.createState()
+  model.addTicket(s, { sessionId: 'n1' })
+  model.addTicket(s, { sessionId: 'n2' })
+  model.addTicket(s, { sessionId: 'p1', priority: 'priority' })
+  model.addTicket(s, { sessionId: 'g1', priority: 'green' })
+  assert.deepEqual(s.waiting.map((t) => t.sessionId), ['g1', 'p1', 'n1', 'n2'])
+  const promoted = model.promotePriority(s, { sessionId: 'n2' })
+  assert.equal(promoted.ok, true)
+  assert.equal(promoted.wasWaiting, true)
+  assert.equal(promoted.ticket, 'A002')
+  assert.equal(s.waiting.find((t) => t.sessionId === 'n2').ticket, 'A002', '保留原号码')
+  assert.deepEqual(s.waiting.map((t) => t.sessionId), ['g1', 'n2', 'p1', 'n1'])
+  const added = model.promotePriority(s, { sessionId: 'p3' })
+  assert.equal(added.ok, true)
+  assert.equal(added.ticket, 'A005')
+  assert.deepEqual(s.waiting.map((t) => t.sessionId), ['g1', 'n2', 'p1', 'p3', 'n1'], '新优先号排在已有优先号之后、普通号之前')
+  const stillGreen = model.promotePriority(s, { sessionId: 'g1' })
+  assert.equal(stillGreen.ok, false)
+  assert.equal(stillGreen.code, 'already_green', '不能把绿通降级为优先')
+  model.takeNextAsActive(s)
+  const after = model.addTicket(s, { sessionId: 'n3', afterSessionId: 'g1' })
+  assert.equal(after.ok, true)
+  assert.deepEqual(s.waiting.map((t) => t.sessionId), ['n2', 'p1', 'p3', 'n1', 'n3'], '普通号即使排在绿通后面也不能越过优先号；同档按票号 n1(A001) 在 n3(A006) 前')
+  const restored = model.normalizeState(JSON.parse(JSON.stringify(s)))
+  assert.equal(restored.waiting.find((t) => t.sessionId === 'p3').priority, 'priority')
+  assert.deepEqual(restored.waiting.map((t) => t.sessionId), ['n2', 'p1', 'p3', 'n1', 'n3'], '重载后同档普通号仍按票号：n1(A001) 在 n3(A006) 前')
+})
+
+await check('优先插队：抢占普通运行号（cancel+暂挂），优先档跑完恢复被暂挂号，再继续其他普通号', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {}, s2: {}, s3: {} })
+  const { svc, notes } = makeService(env)
+  try {
+    await svc.join({ sessionId: 's1', summary: '普通长任务' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, 's1 叫号')
+    await svc.join({ sessionId: 's2', afterSessionId: 's1', summary: '等普通' })
+
+    const r = await svc.priority({ sessionId: 's3', summary: '优先任务' })
+    assert.equal(r.ok, true)
+    assert.equal(r.ticket, 'A003')
+    assert.equal(r.preemptTicket, 'A001')
+    assert.equal(r.preempted?.ticket, 'A001')
+    assert.ok(env.calls.some((c) => c.type === 'cancel' && c.sessionId === 's1'), '应取消正在运行的普通号 A001 当前回合')
+    assert.ok(notes.some((n) => n.kind === 'priority' && n.vars.ticket === 'A003'))
+    assert.ok(notes.some((n) => n.kind === 'paused' && n.vars.ticket === 'A001' && n.vars.resume === false && n.vars.reason === 'priority'))
+
+    // 被抢占普通号还没停稳：此时不能叫优先号
+    env.live.get('s1').running = true
+    await sleep(200)
+    assert.ok(!env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's3'), '被抢占会话没停稳前不能叫优先号')
+
+    env.finish('s1', 'aborted')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's3'), 2500, 's3 优先叫号')
+    const snap = svc.snapshot()
+    assert.equal(snap.rows[0].sessionId, 's3')
+    assert.equal(snap.rows[0].priority, 'priority')
+    assert.equal(snap.rows[0].state, 'running')
+    assert.ok(snap.rows.some((r) => r.sessionId === 's1' && r.state === 'paused' && r.pausedReason === 'priority'), 'A001 应显示为被优先插队暂挂')
+
+    env.finish('s3')
+    await waitFor(() => env.calls.filter((c) => c.type === 'prompt' && c.sessionId === 's1').length === 2, 2500, 'A001 恢复执行')
+    const resumeCall = env.calls.filter((c) => c.type === 'prompt' && c.sessionId === 's1')[1]
+    assert.match(resumeCall.text, /优先插队已经结束/)
+    assert.ok(notes.some((n) => n.kind === 'paused' && n.vars.ticket === 'A001' && n.vars.resume === true && n.vars.reason === 'priority'))
+    await sleep(150)
+    assert.ok(!env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's2'), 'A002 仍在后面')
+
+    env.finish('s1')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's2'), 2500, 'A002 叫号')
+    env.finish('s2')
+    await waitFor(() => svc.snapshot().totals.total === 0, 2000, '队列清空')
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('优先插队：不抢占急诊绿通，绿通结束后优先号先于被暂挂的普通号执行', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {}, s2: {}, s3: {} })
+  const { svc } = makeService(env)
+  try {
+    await svc.join({ sessionId: 's1', summary: '普通长任务' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, 's1 叫号')
+    const g = await svc.green({ sessionId: 's2', summary: '绿通' })
+    assert.equal(g.preemptTicket, 'A001')
+    env.finish('s1', 'aborted')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's2'), 2500, '绿通 s2 叫号')
+    const cancelsBefore = env.calls.filter((c) => c.type === 'cancel' && c.sessionId === 's2').length
+
+    const p = await svc.priority({ sessionId: 's3', summary: '优先' })
+    assert.equal(p.ok, true)
+    assert.equal(p.preempted, null)
+    assert.equal(p.preemptTicket, null)
+    assert.equal(env.calls.filter((c) => c.type === 'cancel' && c.sessionId === 's2').length, cancelsBefore, '不得取消正在运行的绿通')
+    const raw = svc.getState()
+    assert.equal(raw.active.sessionId, 's2')
+    assert.notEqual(raw.active.status, 'preempted')
+    assert.equal(raw.active.priority, 'green')
+    assert.deepEqual(raw.waiting.map((t) => t.sessionId), ['s3', 's1'], '优先号排在绿通之后、被暂挂普通号之前')
+
+    env.finish('s2')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's3'), 2500, '优先 s3 叫号')
+    assert.ok(!env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1' && c.text.includes('优先插队已经结束')), '优先号未完成前不恢复普通号')
+    env.finish('s3')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1' && c.text.includes('恢复')), 2500, '普通号 s1 恢复')
+    env.finish('s1')
+    await waitFor(() => svc.snapshot().totals.total === 0, 2000, '队列清空')
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('优先插队：不抢占同档优先运行号', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {}, p1: {}, q1: {} })
+  const { svc } = makeService(env)
+  try {
+    await svc.join({ sessionId: 's1', summary: '普通' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, 's1 叫号')
+    const first = await svc.priority({ sessionId: 'p1', summary: '优先一' })
+    assert.equal(first.preemptTicket, 'A001')
+    env.finish('s1', 'aborted')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'p1'), 2500, 'p1 叫号')
+    const cancelsBefore = env.calls.filter((c) => c.type === 'cancel' && c.sessionId === 'p1').length
+
+    const second = await svc.priority({ sessionId: 'q1', summary: '优先二' })
+    assert.equal(second.ok, true)
+    assert.equal(second.preempted, null)
+    assert.equal(second.preemptTicket, null)
+    assert.equal(env.calls.filter((c) => c.type === 'cancel' && c.sessionId === 'p1').length, cancelsBefore, '不得取消同档优先号')
+    assert.equal(svc.getState().active.sessionId, 'p1')
+    assert.deepEqual(svc.getState().waiting.map((t) => t.sessionId), ['q1', 's1'])
+
+    env.finish('p1')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'q1'), 2500, 'q1 叫号')
+    env.finish('q1')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1' && c.text.includes('恢复')), 2500, 's1 恢复')
+    env.finish('s1')
+    await waitFor(() => svc.snapshot().totals.total === 0, 2000, '队列清空')
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('优先插队：preemptOnPriority=false 时不抢占普通号，等它结束再跑优先号', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {}, s2: {} })
+  const { svc } = makeService(env)
+  try {
+    await svc.updateConfig({ preemptOnPriority: false })
+    await svc.join({ sessionId: 's1', summary: '普通' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, 's1 叫号')
+    const r = await svc.priority({ sessionId: 's2', summary: '优先' })
+    assert.equal(r.ok, true)
+    assert.equal(r.preempted, null)
+    assert.equal(r.preemptTicket, null)
+    assert.ok(!env.calls.some((c) => c.type === 'cancel' && c.sessionId === 's1'))
+    assert.equal(svc.getState().active.sessionId, 's1')
+    env.finish('s1')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's2'), 2500, 's2 优先叫号')
+    env.finish('s2')
+    await waitFor(() => svc.snapshot().totals.total === 0, 2000, '队列清空')
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('优先插队：配置默认开启、可持久化关闭，通知与状态文案带优先标签', async () => {
+  const cfg = paths.defaultConfig()
+  assert.equal(cfg.preemptOnPriority, true)
+  assert.equal(cfg.notifyTriggers.priority, true)
+  assert.ok(paths.NOTIFY_TRIGGER_KEYS.includes('priority'))
+  assert.equal(paths.mergeConfig({ preemptOnPriority: false }, null).preemptOnPriority, false)
+  assert.equal(paths.mergeConfig(cfg, { preemptOnPriority: false }).preemptOnPriority, false)
+  assert.equal(paths.mergeConfig({ preemptOnPriority: 'nope' }, null).preemptOnPriority, true)
+  const notifyMod = await load('lib/notify.js')
+  const msg = notifyMod.buildMessage('priority', { ticket: 'A009', summary: '插入任务', sessionId: 's3', preemptTicket: 'A001' })
+  assert.match(msg.title, /优先插队 A009/)
+  assert.match(msg.text, /A001 已被暂挂/)
+  const paused = notifyMod.buildMessage('paused', { ticket: 'A001', summary: '普通任务', sessionId: 's1', resume: false, reason: 'priority' })
+  assert.match(paused.title, /优先插队/)
+  assert.match(paused.text, /优先插队/)
+})
+
+await check('优先级排序：新绿通永远第一，被抢占的旧绿通紧跟抢占者，被抢占的优先号排在所有等待优先号之前', async () => {
+  const now = Date.now()
+  // 场景 A：绿通 G0 运行中，G1 在等；新绿通 G2 抢占 G0。
+  let s = model.createState()
+  model.addTicket(s, { sessionId: 'g0', summary: '绿通0', priority: 'green', now })
+  model.takeNextAsActive(s, now)
+  assert.equal(s.active.sessionId, 'g0')
+  model.addTicket(s, { sessionId: 'g1', summary: '绿通1', priority: 'green', now })
+  assert.deepEqual(s.waiting.map((t) => t.sessionId), ['g1'])
+  model.promoteGreen(s, { sessionId: 'g2', summary: '绿通2', now })
+  s.active.status = 'preempted'
+  s.active.preemptedBy = 'green'
+  assert.equal(s.active.status, 'preempted')
+  assert.equal(s.active.preemptedBy, 'green')
+  model.parkPreemptedActive(s, now, 'green')
+  assert.deepEqual(s.waiting.map((t) => t.sessionId), ['g2', 'g0', 'g1'], '新绿通先跑，被抢占旧绿通紧跟其后，再是其他绿通')
+  assert.equal(s.waiting[1].paused, true)
+  assert.equal(s.waiting[1].pausedReason, 'green')
+
+  // 场景 B：优先 P1 运行中，P2 在等；绿通 G 抢占 P1 后，P1 回到优先档最前（P2 之前）。
+  s = model.createState()
+  model.addTicket(s, { sessionId: 'p1', summary: '优先1', priority: 'priority', now })
+  model.takeNextAsActive(s, now)
+  assert.equal(s.active.sessionId, 'p1')
+  model.addTicket(s, { sessionId: 'p2', summary: '优先2', priority: 'priority', now })
+  model.addTicket(s, { sessionId: 'n1', summary: '普通1', priority: 'normal', now })
+  assert.deepEqual(s.waiting.map((t) => t.sessionId), ['p2', 'n1'])
+  model.promoteGreen(s, { sessionId: 'g', summary: '绿通', now })
+  s.active.status = 'preempted'
+  s.active.preemptedBy = 'green'
+  assert.equal(s.active.preemptedBy, 'green')
+  model.parkPreemptedActive(s, now, 'green')
+  assert.deepEqual(s.waiting.map((t) => t.sessionId), ['g', 'p1', 'p2', 'n1'], '被抢占的优先号在等待优先号之前、普通号之前')
+  assert.equal(s.waiting[1].paused, true)
+  assert.equal(s.waiting[1].pausedReason, 'green')
+  const next = model.takeNextAsActive(s, now)
+  assert.equal(next.sessionId, 'g')
+  assert.deepEqual(s.waiting.map((t) => t.sessionId), ['p1', 'p2', 'n1'])
+})
+
+// ── 36. 九档：类别优先于等级，同类别特级 > 高级 > 普通，默认普通 ───────────────
+await check('九档：类别优先于等级，同类别特级>高级>普通，未指定等级默认普通', async () => {
+  assert.equal(model.normalizeGrade(undefined), 'ordinary')
+  assert.equal(model.normalizePriority(undefined), 'normal')
+  assert.equal(model.normalizeGrade('特级'), 'special')
+  assert.equal(model.normalizeGrade('高级'), 'high')
+  assert.equal(model.normalizeGrade('普通'), 'ordinary')
+  assert.equal(model.normalizeGrade('special'), 'special')
+  assert.equal(model.normalizeGrade('乱七八糟'), 'ordinary')
+  assert.equal(model.levelLabel('green', 'special'), '急诊·特级')
+  assert.equal(model.levelLabel('priority', 'high'), '插队·高级')
+  assert.equal(model.levelLabel('normal', undefined), '挂号·普通')
+  // 挂号的最高级也比插队/急诊的最低级低
+  assert.ok(model.ticketRank({ priority: 'normal', grade: 'special' }) < model.ticketRank({ priority: 'priority', grade: 'ordinary' }))
+  assert.ok(model.ticketRank({ priority: 'priority', grade: 'special' }) < model.ticketRank({ priority: 'green', grade: 'ordinary' }))
+
+  const now = Date.now()
+  const s = model.createState()
+  model.addTicket(s, { sessionId: 'g-o', priority: 'green', now })
+  model.addTicket(s, { sessionId: 'g-s', priority: 'green', grade: '特级', now })
+  model.addTicket(s, { sessionId: 'g-h', priority: 'green', grade: 'high', now })
+  model.addTicket(s, { sessionId: 'p-o', priority: 'priority', now })
+  model.addTicket(s, { sessionId: 'p-s', priority: 'priority', grade: 'special', now })
+  model.addTicket(s, { sessionId: 'n-s', priority: 'normal', grade: 'special', now })
+  model.addTicket(s, { sessionId: 'n-o', priority: 'normal', now })
+  assert.deepEqual(
+    s.waiting.map((t) => t.sessionId),
+    ['g-s', 'g-h', 'g-o', 'p-s', 'p-o', 'n-s', 'n-o'],
+    '九档复合顺序：急诊特级 > 高级 > 普通 > 插队特级 > 普通 > 挂号特级 > 普通',
+  )
+  assert.equal(s.waiting.find((t) => t.sessionId === 'g-o').grade, 'ordinary')
+  assert.equal(s.waiting.find((t) => t.sessionId === 'p-o').grade, 'ordinary')
+  assert.equal(s.waiting.find((t) => t.sessionId === 'n-o').grade, 'ordinary')
+
+  // 已在等待的号提升绿通并带等级：保留原号，按新档位重排
+  const s2 = model.createState()
+  model.addTicket(s2, { sessionId: 'x', priority: 'normal', grade: 'special', now })
+  model.addTicket(s2, { sessionId: 'y', priority: 'priority', grade: 'ordinary', now })
+  const oldTicket = s2.waiting.find((t) => t.sessionId === 'x').ticket
+  const promoted = model.promoteGreen(s2, { sessionId: 'x', grade: '高级', now })
+  assert.equal(promoted.ok, true)
+  assert.equal(promoted.ticket, oldTicket)
+  assert.deepEqual(s2.waiting.map((t) => t.sessionId), ['x', 'y'])
+  assert.equal(s2.waiting[0].priority, 'green')
+  assert.equal(s2.waiting[0].grade, 'high')
+})
+
+// ── 36b. 等待顺序：同档按取号先后，不按入队/结束先后 ──────────────────────
+await check('等待排序：同档按票号升序（晚入队的低票号排前），档位仍优先，暂挂仍最前，旧状态重排', async () => {
+  const now = Date.now()
+  // 复现线上：运行中先占号 A022、A023；A023 先结束入队，A022 后结束入队。
+  const s = model.createState()
+  model.reserveTicket(s, { sessionId: 'sid-22', now })
+  model.reserveTicket(s, { sessionId: 'sid-21', now: now + 1 })
+  model.reserveTicket(s, { sessionId: 'sid-23', now: now + 2 })
+  const r23 = model.addTicket(s, { sessionId: 'sid-23', summary: '先入队', now: now + 2000 })
+  const r22 = model.addTicket(s, { sessionId: 'sid-21', summary: '后入队', now: now + 3000 })
+  const r21 = model.addTicket(s, { sessionId: 'sid-22', summary: '再后入队', now: now + 4000 })
+  // 占号：A001=sid-22，A002=sid-21，A003=sid-23；入队先后：A002 → A001 → A003
+  assert.equal(r22.ticket, 'A002')
+  assert.equal(r23.ticket, 'A003')
+  assert.equal(r21.ticket, 'A001')
+  assert.deepEqual(s.waiting.map((t) => t.ticket), ['A001', 'A002', 'A003'], '同档普通号按取号先后：A001→A002→A003，与入队先后无关')
+  assert.deepEqual(s.waiting.map((t) => t.sessionId), ['sid-22', 'sid-21', 'sid-23'])
+
+  // 新加入的同档普通号（更高票号）仍排在队尾
+  const r24 = model.addTicket(s, { sessionId: 'sid-24', summary: '新号', now: now + 5000 })
+  assert.equal(r24.ticket, 'A004')
+  assert.deepEqual(s.waiting.map((t) => t.ticket), ['A001', 'A002', 'A003', 'A004'])
+
+  // 高优先级（即使票号更大）仍排在普通号前
+  const g = model.createState()
+  model.reserveTicket(g, { sessionId: 'n1', now })
+  model.reserveTicket(g, { sessionId: 'g2', now })
+  model.addTicket(g, { sessionId: 'n1', priority: 'normal', now: now + 3000 })
+  model.addTicket(g, { sessionId: 'g2', priority: 'green', grade: 'special', now: now + 4000 })
+  assert.deepEqual(g.waiting.map((t) => t.ticket), ['A002', 'A001'], '急诊特级 A002 仍排在普通 A001 前面')
+
+  // 暂挂（待恢复）仍优先于同档非暂挂号，不参与票号重排
+  const p = model.createState()
+  model.addTicket(p, { sessionId: 'a', priority: 'normal', now })
+  model.addTicket(p, { sessionId: 'b', priority: 'normal', now: now + 1 })
+  p.waiting[1].paused = true
+  model.sortWaiting(p)
+  assert.deepEqual(p.waiting.map((t) => t.sessionId), ['b', 'a'], '同档暂挂号排在非暂挂号前')
+
+  // 旧状态文件里顺序是错的：normalizeState 读取排序时也会按票号纠正
+  const old = model.createState()
+  model.addTicket(old, { sessionId: 'x', now })
+  model.addTicket(old, { sessionId: 'y', now })
+  model.addTicket(old, { sessionId: 'z', now })
+  old.waiting.reverse()
+  const normalized = model.normalizeState(old)
+  assert.deepEqual(normalized.waiting.map((t) => t.ticket), ['A001', 'A002', 'A003'], 'normalizeState 重排旧状态为票号升序')
+  // 票号数值比较：A99 在 A100 前
+  const big = model.createState()
+  big.waiting = [
+    { ticket: 'A100', sessionId: 'b100', priority: 'normal', grade: 'ordinary', enqueuedAt: now },
+    { ticket: 'A99', sessionId: 'b99', priority: 'normal', grade: 'ordinary', enqueuedAt: now - 1 },
+  ]
+  model.sortWaiting(big)
+  assert.deepEqual(big.waiting.map((t) => t.ticket), ['A99', 'A100'], '票号按数值比较而非字符串')
+})
+
+// ── 37. 调度：同类别等级高者抢占低等级运行号并恢复（reason=grade） ─────────────
+await check('调度：挂号特级抢占挂号普通运行号（暂挂），优先类别不被挂号特级抢占，恢复带等级原因', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {}, s2: {}, s3: {} })
+  const { svc, notes } = makeService(env)
+  try {
+    await svc.join({ sessionId: 's1', summary: '普通任务' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, 's1 叫号')
+    assert.match(env.calls.find((c) => c.type === 'prompt' && c.sessionId === 's1').text, /挂号·普通/)
+    assert.match(env.calls.find((c) => c.type === 'prompt' && c.sessionId === 's1').text, /无人值守模式/, '进入挂号系统的会话提示词必须声明无人值守')
+
+    const r = await svc.join({ sessionId: 's2', summary: '挂号特级', grade: '特级' })
+    assert.equal(r.ok, true)
+    assert.equal(r.grade, 'special')
+    assert.equal(r.level, '挂号·特级')
+    assert.equal(r.preemptTicket, 'A001')
+    assert.equal(r.preempted?.reason, 'grade')
+    assert.ok(env.calls.some((c) => c.type === 'cancel' && c.sessionId === 's1'))
+    assert.ok(notes.some((n) => n.kind === 'paused' && n.vars.reason === 'grade' && n.vars.resume === false))
+    env.finish('s1', 'aborted')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's2'), 2500, 's2 叫号')
+    const s2snap = svc.snapshot().rows.find((r) => r.sessionId === 's2')
+    assert.equal(s2snap.level, '挂号·特级')
+    const s1row = svc.snapshot().rows.find((r) => r.sessionId === 's1')
+    assert.equal(s1row.state, 'paused')
+    assert.equal(s1row.pausedReason, 'grade')
+    env.finish('s2')
+    await waitFor(() => env.calls.filter((c) => c.type === 'prompt' && c.sessionId === 's1').length === 2, 2500, 's1 恢复')
+    const resume = env.calls.filter((c) => c.type === 'prompt' && c.sessionId === 's1')[1]
+    assert.match(resume.text, /等级更高的号已经结束/)
+    assert.ok(notes.some((n) => n.kind === 'paused' && n.vars.ticket === 'A001' && n.vars.resume === true && n.vars.reason === 'grade'))
+    env.finish('s1')
+    await waitFor(() => svc.snapshot().totals.total === 0, 2000, '队列清空')
+
+    // 插队·普通 运行中，挂号·特级 不抢占（类别优先于等级）
+    freshStore()
+    const env2 = makeEnv({ p1: {}, p2: {}, n1: {} })
+    const { svc: svc2 } = makeService(env2)
+    try {
+      await svc2.join({ sessionId: 'p1', summary: '插队', priority: 'priority' })
+      await waitFor(() => env2.calls.some((c) => c.type === 'prompt' && c.sessionId === 'p1'), 2000, 'p1 叫号')
+      const nr = await svc2.join({ sessionId: 'n1', summary: '挂号特级', grade: 'special' })
+      assert.equal(nr.ok, true)
+      assert.equal(nr.preempted, null, '挂号特级不得抢占插队·普通')
+      assert.ok(!env2.calls.some((c) => c.type === 'cancel' && c.sessionId === 'p1'))
+      const raw = svc2.getState()
+      assert.equal(raw.active.sessionId, 'p1')
+      assert.notEqual(raw.active.status, 'preempted')
+      env2.finish('p1')
+      await waitFor(() => env2.calls.some((c) => c.type === 'prompt' && c.sessionId === 'n1'), 2500, 'n1 叫号')
+      env2.finish('n1')
+      await waitFor(() => svc2.snapshot().totals.total === 0, 2000, '队列清空')
+    } finally {
+      svc2.dispose()
+    }
+  } finally {
+    svc.dispose()
+  }
+})
+
+// ── 38. 九档下的绿通/插队工具带 grade 的抢占行为 ───────────────────────────
+await check('九档抢占：急诊高级抢占急诊普通；插队高级不抢占急诊普通；插队高级抢占插队普通', async () => {
+  freshStore()
+  const env = makeEnv({ g1: {}, g2: {}, p1: {} })
+  const { svc } = makeService(env)
+  try {
+    await svc.green({ sessionId: 'g1', summary: '急诊普通' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'g1'), 2000, 'g1 叫号')
+    assert.match(env.calls.find((c) => c.type === 'prompt' && c.sessionId === 'g1').text, /急诊·普通/)
+    const g2 = await svc.green({ sessionId: 'g2', summary: '急诊高级', grade: '高级' })
+    assert.equal(g2.level, '急诊·高级')
+    assert.equal(g2.preemptTicket, 'A001')
+    assert.equal(g2.preempted?.reason, 'green')
+    env.finish('g1', 'aborted')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'g2'), 2500, 'g2 叫号')
+    const p1 = await svc.priority({ sessionId: 'p1', summary: '插队高级', grade: '高级' })
+    assert.equal(p1.level, '插队·高级')
+    assert.equal(p1.preempted, null, '插队高级不得抢占急诊普通')
+    env.finish('g2')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'g1' && c.text.includes('恢复执行')), 2500, '恢复')
+    env.finish('g1')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'p1'), 2500, 'p1 叫号')
+    const raw = svc.getState()
+    assert.equal(raw.active.sessionId, 'p1')
+    assert.equal(raw.active.grade, 'high')
+    env.finish('p1')
+    await waitFor(() => svc.snapshot().totals.total === 0, 2000, '队列清空')
+
+    // 同级重置：插队普通运行中，插队高级抢占
+    freshStore()
+    const env2 = makeEnv({ a: {}, b: {} })
+    const { svc: svc2 } = makeService(env2)
+    try {
+      await svc2.priority({ sessionId: 'a', summary: '插队普通' })
+      await waitFor(() => env2.calls.some((c) => c.type === 'prompt' && c.sessionId === 'a'), 2000, 'a 叫号')
+      const hi = await svc2.priority({ sessionId: 'b', summary: '插队高级', grade: 'special' })
+      assert.equal(hi.preemptTicket, 'A001', '插队·特级 应抢占 插队·普通')
+      assert.equal(hi.preempted?.reason, 'priority')
+      env2.finish('a', 'aborted')
+      await waitFor(() => env2.calls.some((c) => c.type === 'prompt' && c.sessionId === 'b'), 2500, 'b 叫号')
+      env2.finish('b')
+      await waitFor(() => env2.calls.filter((c) => c.type === 'prompt' && c.sessionId === 'a').length === 2, 2500, 'a 恢复')
+      env2.finish('a')
+      await waitFor(() => svc2.snapshot().totals.total === 0, 2000, '队列清空')
+    } finally {
+      svc2.dispose()
+    }
+  } finally {
+    svc.dispose()
+  }
+})
+
+// ── 39. 无人值守：进入挂号系统的会话遇到提问自动按推荐/最稳妥回答 ─────────────
+await check('无人值守：仅对进入挂号系统的会话自动回答普通提问；推荐优先、多选选推荐、自由提问用 custom、intent 与系统外会话不接管', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {}, s2: {} })
+  const { svc } = makeService(env)
+  try {
+    const fns = env.handlers?.get('user-questions/request') ?? []
+    assert.ok(fns.length >= 1, 'service 应注册 user-questions/request 处理器')
+    const handler = fns[0]
+    let nextCalled = 0
+    const next = async () => { nextCalled += 1; return { answers: [{ id: 'from-next', selected: [] }] } }
+    const req = (sessionId, questions) => ({ agent: { session: { header: { id: sessionId } } }, questions })
+
+    // 不在挂号系统的会话：交回 next
+    const outside = await handler(req('s1', [{ id: 'q0', question: '选一个', options: [{ label: '推荐方案 (Recommended)' }, { label: '方案B' }] }]), next)
+    assert.equal(nextCalled, 1)
+    assert.deepEqual(outside, { answers: [{ id: 'from-next', selected: [] }] })
+
+    await svc.join({ sessionId: 's1', summary: '排队中的会话' })
+    assert.ok(svc._internals.isManagedSession('s1'))
+    assert.equal(svc._internals.isManagedSession('s2'), false)
+
+    // 单选：推荐项优先
+    const single = await handler(req('s1', [{
+      id: 'q1', question: '怎么做', options: [{ label: '推荐方案 (Recommended)' }, { label: '方案B' }],
+    }]), next)
+    assert.equal(nextCalled, 1, '接管后不应调用 next')
+    assert.deepEqual(single, { answers: [{ id: 'q1', selected: ['推荐方案'] }] }, '推荐项提交时应去掉 (Recommended) 后缀')
+
+    // 单选：无推荐标记时选第一项
+    const noRec = await handler(req('s1', [{ id: 'q2', question: '哪个', options: [{ label: '第一项' }, { label: '第二项' }] }]), next)
+    assert.deepEqual(noRec.answers, [{ id: 'q2', selected: ['第一项'] }])
+
+    // 多选：选中所有推荐项
+    const multi = await handler(req('s1', [{
+      id: 'q3', question: '多选', multiSelect: true,
+      options: [{ label: 'A（推荐）' }, { label: 'B' }, { label: 'C (Recommended)' }],
+    }]), next)
+    assert.deepEqual(multi.answers, [{ id: 'q3', selected: ['A（推荐）', 'C'] }])
+
+    // 自由提问（无 options）：用 custom 文本推进
+    const free = await handler(req('s1', [{ id: 'q4', question: '请给项目起名' }]), next)
+    assert.equal(free.answers[0].id, 'q4')
+    assert.deepEqual(free.answers[0].selected, [])
+    assert.match(free.answers[0].custom, /无人值守/)
+
+    // 审批/计划评审 intent：不触碰，交回 next
+    const before = nextCalled
+    const approval = await handler(req('s1', [{
+      id: 'q5', question: '允许执行？', intent: { kind: 'approval', approve: '允许', reject: '拒绝' },
+      options: [{ label: '允许' }, { label: '拒绝' }],
+    }]), next)
+    assert.equal(nextCalled, before + 1)
+    assert.deepEqual(approval, { answers: [{ id: 'from-next', selected: [] }] })
+
+    // 空问题：不接管
+    const empty = await handler(req('s1', []), next)
+    assert.equal(nextCalled, before + 2)
+    assert.deepEqual(empty, { answers: [{ id: 'from-next', selected: [] }] })
+
+    // 活动号被抢占/叫号后仍算挂号系统内（提示词带无人值守）
+    svc.cancel({ sessionId: 's1' })
+  } finally {
+    svc.dispose()
+  }
+})
+
+// ── 停诊 / 恢复出诊 ─────────────────────────────────────────────────────
+await check('停诊：等待号转入停诊名单、停诊期间拒绝新号与改诊、恢复出诊保留档位重新发号', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {}, s2: {}, s3: {}, s4: {} })
+  const { svc } = makeService(env)
+  try {
+    const g = await svc.green({ sessionId: 's1', summary: '急诊特级长跑', grade: 'special' })
+    assert.equal(g.ok, true)
+    assert.equal(g.ticket, 'A001')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, 'A001 叫号')
+    const j2 = await svc.join({ sessionId: 's2', summary: '等待甲', afterSessionId: 's1' })
+    assert.equal(j2.ticket, 'A002')
+    const j3 = await svc.join({ sessionId: 's3', summary: '等待乙', afterSessionId: 's1', grade: 'high' })
+    assert.equal(j3.ticket, 'A003')
+
+    const stopped = await svc.stop()
+    assert.equal(stopped.ok, true)
+    assert.equal(stopped.closed, true)
+    assert.equal(stopped.suspendedCount, 2)
+    assert.equal(stopped.moved.length, 2)
+    assert.equal(stopped.active.ticket, 'A001', '正在运行的号保留，跑完本轮再停')
+    let snap = svc.snapshot()
+    assert.equal(snap.clinicClosed, true)
+    assert.equal(snap.totals.suspended, 2)
+    assert.deepEqual(
+      snap.rows.filter((r) => r.state === 'suspended').map((r) => [r.ticket, r.sessionId]).sort((a, b) => a[0].localeCompare(b[0])),
+      [['A002', 's2'], ['A003', 's3']],
+    )
+    assert.ok(snap.moves.some((m) => m.type === 'suspend' && m.from === 'A002' && m.sessionId === 's2'))
+    assert.equal((await svc.stop()).code, 'already_closed')
+
+    // 停诊期间：取号/绿通/插队/重挂/改诊全部拒绝
+    for (const [fn, args] of [
+      [svc.reschedule, { sessionId: 's2' }],
+      [svc.reschedule, { ticket: 'A001' }],
+      [svc.join, { sessionId: 's4', summary: '新号' }],
+      [svc.green, { sessionId: 's4', summary: '急件' }],
+      [svc.priority, { sessionId: 's4', summary: '插队' }],
+      [svc.reenroll, { sessionId: 's2', summary: '重挂' }],
+    ]) {
+      const rejected = await fn(args)
+      assert.equal(rejected.ok, false, `${fn.name} 停诊期间应拒绝`)
+      assert.equal(rejected.code, 'clinic_closed', `${fn.name} 应返回 clinic_closed`)
+    }
+    // 停诊中的号被 pre-step 冻结
+    const pre = await env.preStep('s2')
+    assert.equal(pre.nextCalled, false)
+    assert.deepEqual(pre.result, { kind: 'reject' })
+
+    // 取消停诊中的号：直接移出名单、不发给 controller
+    const canceled = await svc.cancel({ sessionId: 's2' })
+    assert.equal(canceled.ok, true)
+    assert.equal(canceled.wasSuspended, true)
+    snap = svc.snapshot()
+    assert.equal(snap.totals.suspended, 1)
+    assert.deepEqual(snap.rows.filter((r) => r.state === 'suspended').map((r) => r.ticket), ['A003'])
+    assert.ok(!env.calls.some((c) => c.type === 'cancel' && c.sessionId === 's2'), '停诊号不在运行，不应发取消请求')
+
+    // 停诊期间运行号跑完：不再叫下一个等待号
+    env.finish('s1')
+    await waitFor(() => svc.snapshot().totals.active === 0, 2000, '停诊中运行号收尾')
+    await sleep(150)
+    assert.ok(!env.calls.some((c) => c.type === 'prompt' && c.sessionId !== 's1'), '停诊期间不得叫等待号')
+    snap = svc.snapshot()
+    assert.equal(snap.totals.active, 0)
+    assert.equal(snap.totals.suspended, 1)
+
+    // 恢复出诊：停诊号保留档位，旧号作废，按原顺序从当前最大号 +1 重新发号
+    const resumed = await svc.resume()
+    assert.equal(resumed.ok, true)
+    assert.equal(resumed.resumed, 1)
+    assert.equal(resumed.assignments.length, 1)
+    const a = resumed.assignments[0]
+    assert.equal(a.from, 'A003')
+    assert.equal(a.sessionId, 's3')
+    assert.equal(a.to, 'A004')
+    assert.equal(a.priority, 'normal')
+    assert.equal(a.grade, 'high')
+    assert.equal(a.level, '挂号·高级')
+    snap = svc.snapshot()
+    assert.equal(snap.clinicClosed, false)
+    assert.equal(snap.totals.suspended, 0)
+    const revived = snap.rows.find((r) => r.sessionId === 's3')
+    assert.equal(revived.ticket, 'A004')
+    assert.equal(revived.reopenedFrom, 'A003')
+    assert.ok(snap.moves.some((m) => m.type === 'reopen' && m.from === 'A003' && m.to === 'A004' && m.grade === 'high'))
+    assert.equal((await svc.resume()).code, 'not_closed')
+
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's3'), 2500, '恢复出诊后 A004 叫号')
+    env.finish('s3')
+    await waitFor(() => svc.snapshot().totals.total === 0, 2000, '恢复后队列清空')
+  } finally {
+    svc.dispose()
+  }
+})
+
+// ── 改诊 ────────────────────────────────────────────────────────────────
+await check('改诊：运行中/等待中的号保留档位重新排队，旧号作废且不影响其他号', async () => {
+  freshStore()
+  const env = makeEnv({ a: {}, b: {} })
+  const { svc } = makeService(env)
+  try {
+    const g = await svc.green({ sessionId: 'a', summary: '急诊特级长跑', grade: 'special' })
+    assert.equal(g.ok, true)
+    assert.equal(g.ticket, 'A001')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'a'), 2000, 'A001 叫号')
+    const jb = await svc.join({ sessionId: 'b', summary: '普通等待', afterSessionId: 'a' })
+    assert.equal(jb.ticket, 'A002')
+
+    // 运行中的急诊特级改诊：旧号 A001 作废 → 新号 A003；档位不变，仍排在普通号 A002 前面
+    const r = await svc.reschedule({ sessionId: 'a', summary: '改诊后的任务' })
+    assert.equal(r.ok, true)
+    assert.equal(r.oldTicket, 'A001')
+    assert.equal(r.ticket, 'A003')
+    assert.equal(r.wasActive, true)
+    assert.equal(r.priority, 'green')
+    assert.equal(r.grade, 'special')
+    assert.equal(r.level, '急诊·特级')
+    assert.equal(r.position, 1)
+    assert.equal(r.summary, '改诊后的任务')
+    assert.ok(env.calls.some((c) => c.type === 'cancel' && c.sessionId === 'a'), '改诊运行中的号应取消当前回合')
+    let snap = svc.snapshot()
+    assert.ok(!snap.rows.some((x) => x.ticket === 'A001'), '旧号 A001 应作废')
+    const moved = snap.rows.find((x) => x.sessionId === 'a')
+    assert.equal(moved.ticket, 'A003')
+    assert.equal(moved.rescheduledFrom, 'A001')
+    assert.equal(moved.priority, 'green')
+    assert.equal(moved.grade, 'special')
+    assert.ok(snap.moves.some((x) => x.type === 'reschedule' && x.from === 'A001' && x.to === 'A003' && x.wasActive === true))
+
+    await waitFor(() => env.calls.filter((c) => c.type === 'prompt' && c.sessionId === 'a').length === 2, 2500, 'A003 改诊后叫号')
+    const promptA = env.calls.filter((c) => c.type === 'prompt' && c.sessionId === 'a').at(-1)
+    assert.match(promptA.text, /A003/)
+
+    // 等待中的普通号改诊：旧号 A002 作废 → 新号 A004，仍在同一档排最后
+    const rb = await svc.reschedule({ sessionId: 'b', summary: '等待中改诊' })
+    assert.equal(rb.ok, true)
+    assert.equal(rb.oldTicket, 'A002')
+    assert.equal(rb.ticket, 'A004')
+    assert.equal(rb.wasActive, false)
+    assert.equal(rb.priority, 'normal')
+    assert.equal(rb.grade, 'ordinary')
+    assert.equal(rb.position, 2)
+    snap = svc.snapshot()
+    assert.ok(!snap.rows.some((x) => x.ticket === 'A002'))
+    const bRow = snap.rows.find((x) => x.sessionId === 'b')
+    assert.equal(bRow.ticket, 'A004')
+    assert.equal(bRow.rescheduledFrom, 'A002')
+    assert.ok(snap.moves.some((x) => x.type === 'reschedule' && x.from === 'A002' && x.to === 'A004' && x.wasActive === false))
+    assert.ok(!env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'b'), 'A003 没跑完前不得叫 A004')
+
+    env.finish('a')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'b'), 2500, 'A004 叫号')
+    const promptB = env.calls.filter((c) => c.type === 'prompt' && c.sessionId === 'b').at(-1)
+    assert.match(promptB.text, /A004/)
+    env.finish('b')
+    await waitFor(() => svc.snapshot().totals.total === 0, 2000, '队列清空')
+    const byTicket = await svc.reschedule({ ticket: 'A099' })
+    assert.equal(byTicket.ok, false)
+    assert.equal(byTicket.code, 'not_found')
+  } finally {
+    svc.dispose()
+  }
+})
+
+// ── 停诊/改诊的模型归一化与跨日重编号 ────────────────────────────────────
+await check('模型：停诊名单与 rescheduledFrom 往返归一化、停诊位置/时长输出、跨日重编号包含停诊号', async () => {
+  const s = model.createState()
+  model.addTicket(s, { sessionId: 's1', summary: '甲', priority: 'green', grade: 'high' })
+  model.addTicket(s, { sessionId: 's2', summary: '乙', priority: 'priority', grade: 'special' })
+  model.addTicket(s, { sessionId: 's3', summary: '丙' })
+  s.active = s.waiting.shift()
+  s.active.status = 'running'
+  const suspended = s.waiting.splice(0)
+  s.clinic.closed = true
+  s.clinic.closedAt = 123
+  s.clinic.suspended = suspended.map((t) => ({ ...t, suspendedAt: 456, reopenedFrom: 'A000' }))
+  const restored = model.normalizeState(JSON.parse(JSON.stringify(s)))
+  assert.equal(restored.clinic.closed, true)
+  assert.equal(restored.clinic.closedAt, 123)
+  assert.equal(restored.clinic.suspended.length, 2)
+  assert.equal(model.totalTickets(restored), 3)
+  const snap = model.snapshot(restored, 1000)
+  assert.equal(snap.clinicClosed, true)
+  assert.equal(snap.totals.suspended, 2)
+  assert.equal(snap.rows.find((r) => r.ticket === 'A001').state, 'running')
+  const suspRows = snap.rows.filter((r) => r.state === 'suspended')
+  assert.deepEqual(suspRows.map((r) => r.ticket), ['A002', 'A003'])
+  assert.ok(suspRows.every((r) => r.suspendedMs === 544 && r.suspendedAt === 456 && r.reopenedFrom === 'A000'))
+  assert.ok(suspRows.every((r) => r.priority === 'normal' || r.priority === 'priority'))
+
+  // rescheduledFrom 持久化往返
+  const raw = JSON.parse(JSON.stringify(restored))
+  raw.clinic.closed = false
+  raw.clinic.suspended = []
+  raw.active = null
+  raw.waiting = [{ ticket: 'A009', sessionId: 's4', summary: '改诊号', priority: 'priority', grade: 'high', enqueuedAt: 1, rescheduledFrom: 'A002' }]
+  raw.seq = 9
+  const rs = model.normalizeState(raw)
+  const snap2 = model.snapshot(rs, 2000)
+  const row = snap2.rows.find((r) => r.ticket === 'A009')
+  assert.equal(row.rescheduledFrom, 'A002')
+  assert.equal(row.priority, 'priority')
+  assert.equal(row.grade, 'high')
+
+  // 跨日重编号：顺序为 active → reserved → waiting → suspended（停诊号不丢号）
+  const s4 = model.createState()
+  s4.ticketDay = '2000-01-01'
+  s4.active = { ticket: 'A007', sessionId: 'run', summary: '跑', priority: 'normal', grade: 'ordinary', enqueuedAt: 1, status: 'running' }
+  s4.waiting = [{ ticket: 'A009', sessionId: 'wait', summary: '等', priority: 'normal', grade: 'ordinary', enqueuedAt: 2 }]
+  s4.clinic.suspended = [{ ticket: 'A006', sessionId: 'susp', summary: '停', priority: 'priority', grade: 'high', enqueuedAt: 3, suspendedAt: 4 }]
+  s4.seq = 9
+  const reset = model.resetTicketsForNewDay(s4, Date.now() + 2 * 86400000)
+  assert.ok(reset && reset.assigned === 3)
+  assert.equal(s4.active.ticket, 'A001')
+  assert.equal(s4.waiting[0].ticket, 'A002')
+  assert.equal(s4.clinic.suspended[0].ticket, 'A003')
+  assert.equal(s4.seq, 3)
+  assert.equal(s4.clinic.suspended[0].priority, 'priority')
+  assert.equal(s4.clinic.suspended[0].grade, 'high')
+  assert.ok(s4.clinic.suspended[0].suspendedAt === 4)
+  assert.equal(model.resetTicketsForNewDay(s4, Date.now() + 2 * 86400000), null)
+})
+
+// ── 汇总 ────────────────────────────────────────────────────────────────
+try {
+  fs.rmSync(tmp, { recursive: true, force: true })
+} catch {
+  /* 临时目录可能被占用，忽略 */
+}
+const failed = results.filter((r) => !r.ok)
+console.log(`\n${results.length - failed.length}/${results.length} 通过` + (failed.length ? `，失败：${failed.map((f) => f.name).join('；')}` : ''))
+process.exit(failed.length ? 1 : 0)

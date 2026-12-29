@@ -1,0 +1,96 @@
+dsh-queue · 排号叫号
+=====================
+让多个 DeepSeek Harness（DSH）会话排队干活：取号、叫号、九档优先级、停诊/复诊/改诊、
+无人值守自动回答、异常续跑与超长上下文接续，全部由插件自动完成。
+
+────────────────────────────────────────
+三步安装
+────────────────────────────────────────
+
+第 1 步：解压到一个固定目录
+  把 Release 里的 dsh-queue-<版本>.zip 解压到任意可读写、不会被误删的目录，例如：
+    Windows：D:\dsh-plugins\dsh-queue
+    macOS / Linux：~/dsh-plugins/dsh-queue
+  解压后该目录里应能看到：
+    package.json  cordis.patch.yml  lib\  skill\  README.md  INSTALL.txt
+
+第 2 步：在 DSH profile 里登记插件
+  找到你正在使用的 profile 目录：
+    Windows：%USERPROFILE%\.dsh\profiles\<profile>
+    macOS / Linux：~/.dsh/profiles/<profile>
+  打开其中的 package.json，改两处：
+  1）在 "dependencies" 里加一行（把路径换成第 1 步的真实绝对路径）：
+       "@duma520/dsh-queue": "link:D:/dsh-plugins/dsh-queue"
+  2）在 "dsh": { "profile": { "bundles": [ ... ] } } 的数组末尾加一项：
+       "@duma520/dsh-queue"
+  如果该 profile 的 package.json 里本来没有 dependencies 或 dsh.profile.bundles，
+  就按上面结构补建；JSON 不允许尾随逗号。
+  （使用 DSH 插件市场/本地安装入口导入本目录也可以，效果等同。）
+
+第 3 步：重启 DSH 并验证
+  完全退出 DSH 再启动，新开一个会话，发送一句话：
+    排队
+  正常情况下应看到类似：
+    已取号 A001（挂号·普通），前面还有 0 位
+  也可以直接调用工具 queue_status 查看当前队列。
+
+  可选：想收到 IM 推送（取号、即将到号、叫号等），profile 里还需要安装
+  @duma520/dsh-notify-sender，并在「排号叫号」设置里确认推送开关。
+
+────────────────────────────────────────
+快速上手
+────────────────────────────────────────
+
+常用一句话（完整规则见 README.md）：
+  排队 / 挂号            取一个普通号（挂号·普通）
+  挂个急诊 / 急诊绿通    取急诊号（默认急诊·普通）
+  插队 / 优先插队        取插队号（默认插队·普通）
+  急诊特级 / 插队高级    指定等级：急诊/插队/挂号 × 特级/高级/普通
+  排队到 A003 后面       插到指定号后面（同档内）
+  查看队列               看当前运行号、等待队列与预计情况
+  改诊 / 改号到队尾      保留类别与等级，在所属档位内重新排到最后
+  重新挂号               作废当前号，重新取一个号排到队尾
+  取消排队               撤销自己的排队
+
+怎么工作：
+  · 同一时刻只让一个号运行；轮到下一号时，插件自动向该会话发消息叫号。
+  · 前一个会话正常结束后，自动推进下一号。
+  · 进入挂号系统后，会话遇到提问会自动无人值守回答，不会卡在确认框上。
+  · 运行中的号异常中断时自动重新挂号续跑；上下文超长时默认自动新建会话接替。
+  · 设置、队列状态都保存在 `~/.dsh/dsh-queue/`（Windows 为 `%USERPROFILE%\.dsh\dsh-queue\`；
+    若设置了环境变量 DSH_QUEUE_DIR 则以它为准），重启不丢。
+
+管理员动作：
+  停诊                   暂停叫新号，等待中的号转入停诊名单（正在运行的号跑完本轮）
+  恢复出诊               把停诊名单按原档位重新发号并自动继续叫号
+
+────────────────────────────────────────
+文件清单（Release 包内）
+────────────────────────────────────────
+  dsh-queue-<版本>/
+    package.json            插件清单（名称、版本、入口、脚本）
+    cordis.patch.yml        Host 插件声明
+    lib/                    插件源码（index / model / service / recovery / notify 等）
+    skill/                  AI 触发词与使用规则
+    README.md               从零基础到高级应用的完整说明书
+    INSTALL.txt             本文件
+    软件升级迭代记录.md      版本历史与变更记录
+    避坑指南.md             常见坑与排查
+    LICENSE                 AGPL-3.0
+
+  Release 包不包含 scaffold/（离线回归测试脚本）、version/（历史归档）和 .git。
+  如需运行回归测试，请克隆 GitHub 仓库：
+    git clone https://github.com/duma520/dsh-queue.git
+    cd dsh-queue
+    npm test
+
+────────────────────────────────────────
+卸载
+────────────────────────────────────────
+  1. 在 profile 的 package.json 中，从 dependencies 和 dsh.profile.bundles 里移除
+     "@duma520/dsh-queue"。
+  2. 重启 DSH。
+  3. 如不再需要队列配置，可删除 DSH 数据目录下的 dsh-queue 文件夹。
+
+遇到问题请先看 README.md 的「排错手册」与「FAQ」两章；反馈请到
+https://github.com/duma520/dsh-queue/issues

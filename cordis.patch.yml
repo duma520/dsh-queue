@@ -1,0 +1,4 @@
+# @duma520/dsh-queue bundle declaration：向 host 复合体插入一个排号叫号插件条目
+- insert:
+    - id: dsh-queue
+      name: "@duma520/dsh-queue"
