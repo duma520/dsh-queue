@@ -652,7 +652,7 @@ await check('自动续跑：用户手动中止（aborted.user）不触发自动�
 })
 
 // ── 18. 急诊绿通：在正在运行的会话里发起（线上“暂无运行中的号”停摆回归） ──
-await check('急诊绿通：在正在运行的会话里发起 → 被抢占号立刻暂挂，绿通号直接登记为正在运行，不等当前会话结束', async () => {
+await check('急诊绿通：在正在运行的会话里发起 → 被抢占号立刻暂挂；登记回合结束 settle 后再叫号，不在登记回合抢跑', async () => {
   freshStore()
   const env = makeEnv({ s1: {}, s2: {}, s3: {} })
   // 模拟真实 cancel：被抢占会话收到取消后不会瞬时就绪（还在收尾）
@@ -666,7 +666,7 @@ await check('急诊绿通：在正在运行的会话里发起 → 被抢占号�
     await svc.join({ sessionId: 's1', summary: '长任务一' })
     await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, 'A001 叫号')
     env.startTurn('s1')
-    // 本会话 s2 正在运行（用户正在对话），它挂号 → A002 等待
+    // 本会话 s2 正在运行（用户正在对话，登记回合还没结束），它挂号 → A002 等待
     env.live.get('s2').running = true
     await svc.join({ sessionId: 's2', summary: '急诊会话' })
     await svc.join({ sessionId: 's3', summary: '普通排队' })
@@ -676,31 +676,159 @@ await check('急诊绿通：在正在运行的会话里发起 → 被抢占号�
     const r = await svc.green({ sessionId: 's2' })
     assert.equal(r.ok, true)
     assert.equal(r.ticket, 'A002')
-    await waitFor(() => {
-      const st = svc.getState()
-      return st.active?.ticket === 'A002' && st.active?.status === 'running'
-    }, 3000, '绿通号直接成为运行中')
-    const raw = svc.getState()
-    const snap = model.snapshot(raw)
-    assert.equal(raw.active.sessionId, 's2')
-    assert.equal(snap.totals.active, 1, '“正在叫号”必须显示有运行中的号，不能是 0')
-    const parked = snap.rows.find((t) => t.ticket === 'A001')
-    assert.ok(parked, '被抢占的 A001 应立刻暂挂到等待队列')
-    assert.equal(parked.state, 'paused')
-    assert.equal(parked.position, 2, '排在第 1 位绿通之后')
-    assert.equal(raw.waiting[0].ticket, 'A001', '绿通出队后，被暂挂号排在最前')
-    assert.equal(raw.waiting[1].ticket, 'A003', '普通号 A003 仍在等待')
-    assert.equal(env.calls.filter((c) => c.type === 'prompt' && c.sessionId === 's2').length, 0, '已在运行的绿通会话不应再被 prompt 唤醒')
     assert.ok(env.calls.some((c) => c.type === 'cancel' && c.sessionId === 's1'), '应取消被抢占的 A001')
-    assert.ok(notes.some((n) => n.kind === 'called' && n.vars.ticket === 'A002'))
+    // 被抢占号立刻暂挂；绿通号排在最前，但登记回合未结束前不得被叫号、不得标成运行中
+    await waitFor(() => svc.getState().waiting.some((t) => t.ticket === 'A001' && t.paused === true), 3000, 'A001 立刻暂挂')
+    await sleep(200)
+    let raw = svc.getState()
+    const snap0 = model.snapshot(raw)
+    assert.equal(raw.waiting[0].ticket, 'A002', '绿通号排在队首')
+    assert.equal(raw.waiting[1].ticket, 'A001', '被暂挂的 A001 紧随绿通号之后')
+    assert.equal(snap0.rows.find((t) => t.ticket === 'A001')?.state, 'paused', '被抢占的 A001 应立刻显示为暂挂')
+    assert.ok(!raw.actives.some((a) => a.ticket === 'A002'), '登记回合未结束前不得把绿通号标成运行中')
+    assert.equal(env.calls.filter((c) => c.type === 'prompt' && c.sessionId === 's2').length, 0, '登记回合未结束前不得 prompt 本会话')
+    assert.ok(!notes.some((n) => n.kind === 'called' && n.vars.ticket === 'A002'), '登记回合未结束前不得发 called 通知')
 
-    // 被抢占的 s1 随后收尾结束；绿通 s2 结束后，A001 应带“恢复”文案被叫回
+    // 被抢占的 s1 收尾停稳，但 s2 的登记回合还在跑：仍不得叫号
     env.finish('s1', { kind: 'aborted', reason: { kind: 'user' } })
+    await sleep(200)
+    assert.equal(env.calls.filter((c) => c.type === 'prompt' && c.sessionId === 's2').length, 0, 's2 登记回合未结束时不得叫号')
+
+    // s2 登记回合结束 → 等待叫号期间被冻结 → 新回合被 prompt 叫起执行任务
+    env.finish('s2')
+    const ps = await env.preStep('s2')
+    assert.equal(ps.nextCalled, false, '登记回合结束、等待叫号期间会话被冻结，不能自己继续跑')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's2' && c.text.includes('A002')), 3000, 's2 登记回合结束后被叫号')
+    assert.match(env.calls.find((c) => c.type === 'prompt' && c.sessionId === 's2').text, /排号叫号/)
+    assert.ok(notes.some((n) => n.kind === 'called' && n.vars.ticket === 'A002'))
+    raw = svc.getState()
+    assert.equal(raw.active.ticket, 'A002')
+    assert.equal(raw.active.sessionId, 's2')
+    // s2 接住叫号实际开跑（新回合）→ 结束 → A001 应带“恢复”文案被叫回
+    env.startTurn('s2')
     env.finish('s2')
     await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1' && c.text.includes('恢复')), 3000, 'A001 恢复叫号')
     const st2 = svc.getState()
     assert.equal(st2.active.ticket, 'A001')
     assert.equal(st2.active.resumedFromPause, true)
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('自挂号：运行中的会话自己挂号 → 登记回合只是取号，不标运行中、不记 completed；回合结束冻结后被叫号，新回合执行完才 completed', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {} })
+  const { svc, notes } = makeService(env)
+  try {
+    // 模拟线上 A043：用户在本会话里说“挂号，任务：核查 X”，工具在运行中的登记回合里被调用
+    env.live.get('s1').running = true
+    const r = await svc.join({ sessionId: 's1', summary: '核查 X' })
+    assert.equal(r.ok, true)
+    assert.equal(r.ticket, 'A001')
+
+    // 登记回合还没结束：不标 active、不 prompt、不记 completed，登记回合本身不被冻结
+    await sleep(250)
+    let st = svc.getState()
+    assert.equal(st.actives.length, 0, '登记回合内不得把自挂号标成运行中')
+    assert.equal(st.waiting.length, 1)
+    assert.equal(st.waiting[0].ticket, 'A001')
+    assert.equal(st.history.length, 0, '登记回合内不得记 completed')
+    assert.equal(env.calls.filter((c) => c.type === 'prompt').length, 0, '登记回合内不得向本会话投递叫号 prompt')
+    assert.equal((await env.preStep('s1')).nextCalled, true, '登记回合的 pre-step 不应被拒绝')
+    assert.ok(!notes.some((n) => n.kind === 'called'), '登记回合内不得发 called 通知')
+
+    // 模型只回复“已挂好”就结束登记回合（线上只跑了 16 秒的那一步）
+    env.finish('s1')
+    const ps = await env.preStep('s1')
+    assert.equal(ps.nextCalled, false, '登记回合结束、等待叫号期间会话被冻结')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1' && c.text.includes('A001')), 3000, '自挂号会话被叫号')
+    const call = env.calls.find((c) => c.type === 'prompt' && c.sessionId === 's1')
+    assert.match(call.text, /排号叫号/)
+    assert.match(call.text, /核查 X/, '叫号消息必须带原任务 summary')
+    assert.match(call.text, /无人值守/, '叫号消息必须声明无人值守模式')
+    assert.ok(notes.some((n) => n.kind === 'called' && n.vars.ticket === 'A001'))
+    st = svc.getState()
+    assert.equal(st.history.length, 0, '叫号刚开始，不能提前记 completed')
+    assert.equal(st.active.ticket, 'A001')
+
+    // 叫号后的新回合真正执行任务：跑着的时候不能被算完成
+    env.startTurn('s1')
+    await sleep(900)
+    assert.equal(svc.getState().history.length, 0, '新回合执行期间不得被算 completed')
+    assert.equal(svc.getState().active?.ticket, 'A001')
+
+    env.finish('s1')
+    await waitFor(() => svc.getState().history.some((h) => h.ticket === 'A001' && h.outcome === 'completed'), 3000, '新回合结束后记 completed')
+    const row = svc.getState().history.find((h) => h.ticket === 'A001')
+    assert.ok(row.finishedAt >= row.startedAt, 'completed 时间必须晚于叫号开始时间')
+    assert.equal(svc.getState().actives.length, 0)
+    assert.equal(svc.getState().waiting.length, 0)
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('自挂号：多坐诊位有空位时也不在登记回合抢跑，登记回合结束 settle 后才叫号', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {}, s2: {} })
+  const { svc } = makeService(env)
+  try {
+    await svc.updateConfig({ doctorCount: 2 })
+    // s1 正常叫号运行，占一个坐诊位；doctorCount=2 还有一个空位
+    await svc.join({ sessionId: 's1', summary: '长任务' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, 'A001 叫号')
+    env.startTurn('s1')
+
+    // s2 在运行中（登记回合）自己挂号：还有空坐诊位，但也不能在登记回合里抢跑
+    env.live.get('s2').running = true
+    const r = await svc.join({ sessionId: 's2', summary: '核查任务' })
+    assert.equal(r.ok, true)
+    assert.equal(r.ticket, 'A002')
+    await sleep(300)
+    let st = svc.getState()
+    assert.equal(st.actives.length, 1, '空坐诊位不得把登记中的自挂号会话标成运行中')
+    assert.equal(st.actives[0].ticket, 'A001')
+    assert.equal(env.calls.filter((c) => c.type === 'prompt' && c.sessionId === 's2').length, 0, '登记回合未结束前不得 prompt s2')
+
+    env.finish('s2')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's2' && c.text.includes('A002')), 3000, 's2 被叫号')
+    st = svc.getState()
+    assert.equal(st.actives.length, 2, '登记回合结束后才补位成为第二个运行号')
+    assert.ok(st.actives.some((a) => a.ticket === 'A002'))
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('自挂号：满员时运行中会话发优先插队 → 立刻抢占并暂挂最低档运行号；登记回合结束 settle 后叫号', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {}, s2: {} })
+  const { svc } = makeService(env)
+  try {
+    await svc.join({ sessionId: 's1', summary: '长任务' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, 'A001 叫号')
+    env.startTurn('s1')
+
+    env.live.get('s2').running = true
+    const r = await svc.priority({ sessionId: 's2', summary: '插队任务' })
+    assert.equal(r.ok, true)
+    assert.equal(r.ticket, 'A002')
+    assert.equal(r.preemptTicket, 'A001')
+    await waitFor(() => svc.getState().waiting.some((t) => t.ticket === 'A001' && t.paused === true), 3000, 'A001 立刻暂挂')
+    await sleep(200)
+    let st = svc.getState()
+    assert.equal(st.waiting[0].ticket, 'A002', '插队号排在队首')
+    assert.ok(!st.actives.some((a) => a.ticket === 'A002'), '登记回合未结束前不得标运行中')
+    assert.equal(env.calls.filter((c) => c.type === 'prompt' && c.sessionId === 's2').length, 0, '登记回合未结束前不得 prompt s2')
+
+    env.finish('s1', 'aborted')
+    await sleep(150)
+    assert.equal(env.calls.filter((c) => c.type === 'prompt' && c.sessionId === 's2').length, 0, 's2 登记回合未结束前仍不得叫号')
+    env.finish('s2')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's2' && c.text.includes('A002')), 3000, 's2 被叫号')
+    st = svc.getState()
+    assert.equal(st.active.ticket, 'A002')
   } finally {
     svc.dispose()
   }
@@ -2342,6 +2470,302 @@ await check('超窗续跑协同：排号会话留给排号处理，非排号会�
     }
     svc.dispose()
     assert.equal(globalThis[bridgeKey], undefined, 'dispose 后 bridge 应被清理')
+  }
+})
+
+// ── 改号（只重排等待号码与队列顺序）──────────────────────────────────────
+function seedRenumberQueue(mutator = null) {
+  freshStore()
+  const waiting = []
+  for (let n = 2; n <= 10; n += 1) {
+    waiting.push({
+      ticket: model.ticketLabel(n), sessionId: `s${n}`, summary: `任务${n}`, priority: 'normal', grade: 'ordinary',
+      enqueuedAt: 1000 + n, afterSessionId: null, gate: false, freezeArmed: true,
+    })
+  }
+  const state = {
+    version: 1, seq: 10, ticketDay: model.dayKey(Date.now()),
+    active: { ticket: 'A001', sessionId: 'runner', summary: '正在运行', priority: 'normal', grade: 'ordinary', status: 'running', startedAt: 500 },
+    waiting, reserved: [], history: [],
+  }
+  if (mutator) mutator(state)
+  paths.saveState(state)
+  const sessions = { runner: { running: true } }
+  for (let n = 2; n <= 10; n += 1) sessions[`s${n}`] = {}
+  const env = makeEnv(sessions)
+  const made = makeService(env)
+  return { env, ...made }
+}
+
+await check('改号：A010→A002 后原 A002..A009 依次顺延为 A003..A010，任务与运行号不变', async () => {
+  const { env, svc } = seedRenumberQueue()
+  try {
+    assert.deepEqual(svc.getState().waiting.map((t) => `${t.ticket}:${t.sessionId}`), [
+      'A002:s2', 'A003:s3', 'A004:s4', 'A005:s5', 'A006:s6', 'A007:s7', 'A008:s8', 'A009:s9', 'A010:s10',
+    ])
+    const r = await svc.renumber({ ticket: 'a010', to: '2' })
+    assert.equal(r.ok, true, JSON.stringify(r))
+    assert.equal(r.ticket, 'A002')
+    assert.equal(r.oldTicket, 'A010')
+    assert.equal(r.line, 'outpatient')
+    assert.equal(r.lineName, '门诊')
+    assert.equal(r.level, '挂号·普通')
+    assert.equal(r.position, 2)
+    assert.equal(r.ahead, 1)
+    assert.equal(r.total, 10)
+    assert.equal(r.lineTotal, 10)
+    assert.equal(r.summary, '任务10')
+    assert.deepEqual(r.changes.map((c) => `${c.from}>${c.to}`), [
+      'A010>A002', 'A002>A003', 'A003>A004', 'A004>A005', 'A005>A006', 'A006>A007', 'A007>A008', 'A008>A009', 'A009>A010',
+    ])
+    const map = Object.fromEntries(svc.getState().waiting.map((t) => [t.sessionId, t.ticket]))
+    assert.deepEqual(map, {
+      s10: 'A002', s2: 'A003', s3: 'A004', s4: 'A005', s5: 'A006', s6: 'A007', s7: 'A008', s8: 'A009', s9: 'A010',
+    })
+    assert.deepEqual(svc.getState().waiting.map((t) => t.ticket), [
+      'A002', 'A003', 'A004', 'A005', 'A006', 'A007', 'A008', 'A009', 'A010',
+    ])
+    assert.equal(svc.getState().waiting[0].summary, '任务10', '任务内容随会话整体移动，不串号')
+    assert.equal(svc.getState().waiting[0].priority, 'normal')
+    assert.equal(svc.getState().waiting[0].grade, 'ordinary')
+    assert.equal(svc.getState().active.ticket, 'A001', '运行中的号不被重排')
+    assert.equal(svc.getState().active.sessionId, 'runner')
+    assert.equal(svc.getState().seq, 10, '改号不改变已发号上限')
+    assert.equal(env.calls.some((c) => c.type === 'cancel' || c.type === 'prompt'), false, '改号不取消、不叫号')
+    const snap = svc.snapshot()
+    assert.equal(snap.moves.filter((m) => m.type === 'renumber').length, 9)
+    assert.ok(snap.moves.some((m) => m.type === 'renumber' && m.from === 'A010' && m.to === 'A002' && m.sessionId === 's10'))
+    const raw = JSON.parse(fs.readFileSync(path.join(tmp, 'state.json'), 'utf8'))
+    assert.equal(raw.moves.filter((m) => m.type === 'renumber').length, 9, 'renumber 变更要连同类型一起落盘')
+    assert.ok(model.normalizeState(raw).moves.every((m) => m.type === 'renumber'), '模型归一化不得把 renumber 改写成 reschedule')
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('改号：向后调 A002→A005 时原 A003..A005 前移补位为 A002..A004', async () => {
+  const { env, svc } = seedRenumberQueue()
+  try {
+    const r = await svc.renumber({ ticket: 'A002', to: 'A005' })
+    assert.equal(r.ok, true, JSON.stringify(r))
+    assert.equal(r.ticket, 'A005')
+    assert.equal(r.position, 5)
+    assert.equal(r.ahead, 4)
+    assert.deepEqual(r.changes.map((c) => `${c.from}>${c.to}`), ['A002>A005', 'A003>A002', 'A004>A003', 'A005>A004'])
+    const map = Object.fromEntries(svc.getState().waiting.map((t) => [t.sessionId, t.ticket]))
+    assert.deepEqual(map, {
+      s3: 'A002', s4: 'A003', s5: 'A004', s2: 'A005', s6: 'A006', s7: 'A007', s8: 'A008', s9: 'A009', s10: 'A010',
+    })
+    assert.equal(svc.getState().waiting.find((t) => t.sessionId === 's2').summary, '任务2')
+    assert.equal(svc.getState().seq, 10)
+    assert.equal(env.calls.some((c) => c.type === 'cancel' || c.type === 'prompt'), false)
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('改号：拒绝同号/运行目标/空目标/不存在目标/跨线/跨档，失败时队列完全不变', async () => {
+  const { svc } = seedRenumberQueue((state) => {
+    state.waiting.find((t) => t.sessionId === 's7').grade = 'high'
+  })
+  try {
+    const before = JSON.stringify(svc.getState().waiting.map((t) => [t.ticket, t.sessionId, t.grade, t.priority]))
+    const cases = [
+      [{ ticket: 'A005', to: 'A005' }, 'same'],
+      [{ ticket: 'A005', to: 'A001' }, 'target_running'],
+      [{ ticket: 'A005', to: 'A099' }, 'target_not_found'],
+      [{ ticket: 'A005', to: 'B002' }, 'cross_line'],
+      [{ ticket: 'A005', to: 'A007' }, 'rank_mismatch'],
+      [{ ticket: 'A005', to: '' }, 'invalid'],
+      [{ ticket: '', to: 'A002' }, 'invalid'],
+      [{ ticket: 'A099', to: 'A002' }, 'not_found'],
+    ]
+    for (const [args, code] of cases) {
+      const r = await svc.renumber(args)
+      assert.equal(r.ok, false, `${JSON.stringify(args)} 不应成功`)
+      assert.equal(r.code, code, `${JSON.stringify(args)} 应返回 ${code}，实际 ${r.code}：${r.message}`)
+      assert.ok(typeof r.message === 'string' && r.message.length > 0)
+      assert.equal('error' in r, false)
+    }
+    assert.equal(JSON.stringify(svc.getState().waiting.map((t) => [t.ticket, t.sessionId, t.grade, t.priority])), before, '失败不得改号或改顺序')
+    assert.equal(svc.getState().seq, 10)
+    assert.ok(!svc.getState().moves.some((m) => m.type === 'renumber'), '失败不得记入 renumber 流水')
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('改号：运行中的源号可改号，不打断当前回合、不改旧号留下空档；turn/end 后暂停并按新号排队', async () => {
+  const { env, svc } = seedRenumberQueue()
+  try {
+    const r = await svc.renumber({ ticket: 'A001', to: 'A002' })
+    assert.equal(r.ok, true, JSON.stringify(r))
+    assert.equal(r.ticket, 'A002')
+    assert.equal(r.oldTicket, 'A001')
+    assert.equal(r.wasActive, true)
+    assert.equal(r.requeueAfterTurn, true)
+    assert.equal(r.position, 0)
+    assert.equal(env.calls.some((c) => c.type === 'cancel' || c.type === 'prompt'), false, '运行中的源号改号不得取消或重新叫号')
+    const active = svc.getState().active
+    assert.equal(active.ticket, 'A002')
+    assert.equal(active.sessionId, 'runner')
+    const waiting = svc.getState().waiting
+    assert.equal(waiting.find((t) => t.sessionId === 's2').ticket, 'A001', '原 A002 的等待号前移补上源号留下的空档')
+    assert.equal(waiting.find((t) => t.sessionId === 'runner'), undefined, '当前回合未结束前仍在运行')
+
+    env.finish('runner')
+    const afterWaiting = svc.getState().waiting
+    const requeued = afterWaiting.find((t) => t.sessionId === 'runner')
+    assert.ok(requeued, 'turn/end 后运行中的源号应进入等待队列')
+    assert.equal(requeued.ticket, 'A002', '按改后的新号重新排队')
+    assert.equal(requeued.freezeArmed, true)
+    assert.equal(requeued.renumberedFrom, 'A001')
+    assert.equal(requeued.summary, '正在运行')
+    assert.equal(svc.getState().active?.sessionId === 'runner', false, '已离开发号运行位，等待重新叫号')
+    assert.equal(svc.getState().history.some((h) => h.sessionId === 'runner'), false, '不写入 completed 历史')
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('改号：暂挂号保持原号并作为固定占位，顺延跳过它；暂挂号不能作为源或目标', async () => {
+  const { svc } = seedRenumberQueue((state) => {
+    const t = state.waiting.find((x) => x.sessionId === 's4')
+    t.paused = true
+    t.pausedAt = 999
+    t.pausedReason = 'green'
+  })
+  try {
+    const asSource = await svc.renumber({ ticket: 'A004', to: 'A002' })
+    assert.equal(asSource.ok, false)
+    assert.equal(asSource.code, 'source_paused')
+    const asTarget = await svc.renumber({ ticket: 'A002', to: 'A004' })
+    assert.equal(asTarget.ok, false)
+    assert.equal(asTarget.code, 'target_paused')
+
+    const r = await svc.renumber({ ticket: 'A010', to: 'A002' })
+    assert.equal(r.ok, true, JSON.stringify(r))
+    assert.equal(r.ticket, 'A002')
+    assert.equal(r.position, 3, '暂挂号 A004 仍排在等待队首，占一个前序位置')
+    assert.equal(r.ahead, 2)
+    assert.deepEqual(r.changes.map((c) => `${c.from}>${c.to}`), [
+      'A010>A002', 'A002>A003', 'A003>A005', 'A005>A006', 'A006>A007', 'A007>A008', 'A008>A009', 'A009>A010',
+    ])
+    const map = Object.fromEntries(svc.getState().waiting.map((t) => [t.sessionId, t.ticket]))
+    assert.deepEqual(map, {
+      s10: 'A002', s2: 'A003', s4: 'A004', s3: 'A005', s5: 'A006', s6: 'A007', s7: 'A008', s8: 'A009', s9: 'A010',
+    })
+    assert.equal(svc.getState().waiting.find((t) => t.sessionId === 's4').paused, true, '暂挂状态不丢')
+    assert.equal(svc.getState().waiting.find((t) => t.sessionId === 's4').pausedReason, 'green')
+    assert.equal(svc.getState().waiting[0].sessionId, 's4', '暂挂号仍按规则排在等待队首')
+    assert.equal(svc.getState().waiting[0].ticket, 'A004', '暂挂号号码不动')
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('改号：停诊期间不受理（clinic_closed）', async () => {
+  const { svc } = seedRenumberQueue()
+  try {
+    const stopped = await svc.stop()
+    assert.equal(stopped.ok, true)
+    const r = await svc.renumber({ ticket: 'A010', to: 'A002' })
+    assert.equal(r.ok, false)
+    assert.equal(r.code, 'clinic_closed')
+    assert.ok(r.message.includes('改号'))
+    assert.ok(!svc.getState().moves.some((m) => m.type === 'renumber'))
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('Web API：快捷操作路由已注册（停诊/恢复出诊/改诊/出院/重新挂号）并正确处理错误请求', async () => {
+  freshStore()
+  const env = makeEnv({})
+  const tools = []
+  let route = null
+  env.ctx.effect = (fn) => {
+    try {
+      const dispose = fn()
+      return typeof dispose === 'function' ? dispose : () => {}
+    } catch {
+      return () => {}
+    }
+  }
+  env.ctx.tools = { register: (tool) => { tools.push(tool); return () => {} } }
+  env.ctx.webServer = { register: (r) => { route = r; return () => {} } }
+  const indexMod = await load('lib/index.js')
+  const svc = indexMod.apply(env.ctx, {})
+  const API = indexMod.API_PREFIX
+  assert.ok(route && route.kind === 'prefix' && route.path === API, 'webServer prefix 路由应已注册')
+  const call = async (method, sub, body, raw = false) => {
+    let status = 0
+    let text = ''
+    const req = {
+      method,
+      url: API + sub,
+      async *[Symbol.asyncIterator]() {
+        if (body !== undefined) yield Buffer.from(raw ? body : JSON.stringify(body))
+      },
+    }
+    const res = {
+      writeHead(code) { status = code },
+      end(chunk) { text = String(chunk ?? '') },
+    }
+    await route.handler(req, res)
+    let json = null
+    try { json = JSON.parse(text) } catch { /* 保留 text 供断言 */ }
+    return { status, text, json }
+  }
+  try {
+    const state = await call('GET', '/state')
+    assert.equal(state.status, 200)
+    assert.equal(state.json.ok, true)
+    assert.equal(state.json.config.enabled, true)
+
+    const unknown = await call('POST', '/no-such-action', {})
+    assert.equal(unknown.status, 404)
+    assert.equal(unknown.json.ok, false)
+
+    const stopped = await call('POST', '/stop')
+    assert.equal(stopped.status, 200)
+    assert.equal(stopped.json.ok, true)
+    assert.equal(stopped.json.closed, true)
+    const stoppedAgain = await call('POST', '/stop')
+    assert.equal(stoppedAgain.status, 200)
+    assert.equal(stoppedAgain.json.code, 'already_closed')
+    assert.ok(String(stoppedAgain.json.error).includes('停诊'))
+
+    const resumed = await call('POST', '/resume')
+    assert.equal(resumed.status, 200)
+    assert.equal(resumed.json.ok, true)
+    const resumedAgain = await call('POST', '/resume')
+    assert.equal(resumedAgain.json.code, 'not_closed')
+
+    const badJson = await call('POST', '/reschedule', '{bad', true)
+    assert.equal(badJson.status, 400)
+    assert.equal(badJson.json.ok, false)
+    const badBody = await call('POST', '/discharge', [])
+    assert.equal(badBody.status, 400)
+    assert.equal(badBody.json.ok, false)
+
+    const noTarget = await call('POST', '/reschedule', { ticket: 'A999' })
+    assert.equal(noTarget.status, 200)
+    assert.equal(noTarget.json.ok, false)
+    assert.equal(noTarget.json.code, 'not_found')
+    assert.ok(String(noTarget.json.error).length > 0)
+
+    const noSession = await call('POST', '/reenroll', {})
+    assert.equal(noSession.status, 200)
+    assert.equal(noSession.json.ok, false)
+    assert.ok(String(noSession.json.error).length > 0)
+
+    const wrongLine = await call('POST', '/discharge', { ticket: 'A003' })
+    assert.equal(wrongLine.status, 200)
+    assert.equal(wrongLine.json.ok, false)
+    assert.ok(String(wrongLine.json.error).includes('住院'))
+  } finally {
+    svc.dispose()
   }
 })
 
