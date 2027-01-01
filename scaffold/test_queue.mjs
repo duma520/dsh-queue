@@ -133,6 +133,7 @@ function makeService(env) {
 
 const results = []
 async function check(name, fn) {
+  if (process.env.QTEST_FILTER && !name.includes(process.env.QTEST_FILTER)) return
   try {
     await fn()
     results.push({ name, ok: true })
@@ -1801,6 +1802,130 @@ await check('停诊：等待号转入停诊名单、停诊期间拒绝新号与�
   }
 })
 
+await check('停诊兜底：空队列停诊→恢复不出错、不凭空发号，重复操作返回幂等提示', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {} })
+  const { svc } = makeService(env)
+  try {
+    assert.equal(svc.snapshot().totals.total, 0)
+    const stopped = await svc.stop()
+    assert.equal(stopped.ok, true)
+    assert.equal(stopped.closed, true)
+    assert.equal(stopped.suspendedCount, 0)
+    assert.equal(stopped.empty, true, '空队列停诊应标记 empty=true')
+    assert.equal(stopped.active, null)
+    let snap = svc.snapshot()
+    assert.equal(snap.clinicClosed, true)
+    assert.equal(snap.totals.total, 0)
+    // 重复停诊：幂等提示，仍明确 empty
+    const again = await svc.stop()
+    assert.equal(again.ok, false)
+    assert.equal(again.code, 'already_closed')
+    assert.equal(again.empty, true)
+    // 停诊期间新号仍被拒绝
+    const rejected = await svc.join({ sessionId: 's1', summary: '停诊期' })
+    assert.equal(rejected.ok, false)
+    assert.equal(rejected.code, 'clinic_closed')
+    // 空队列恢复出诊：成功、resumed=0、empty=true，不凭空叫任何会话
+    const resumed = await svc.resume()
+    assert.equal(resumed.ok, true)
+    assert.equal(resumed.resumed, 0)
+    assert.equal(resumed.empty, true, '空停诊名单恢复应标记 empty=true')
+    assert.equal(resumed.recovered, false)
+    assert.deepEqual(resumed.assignments, [])
+    snap = svc.snapshot()
+    assert.equal(snap.clinicClosed, false)
+    assert.equal(snap.totals.total, 0)
+    await sleep(150)
+    assert.equal(env.calls.filter((c) => c.type === 'prompt').length, 0, '空队列停诊再恢复不得凭空发号')
+    // 再次恢复：not_closed 幂等提示
+    const againResume = await svc.resume()
+    assert.equal(againResume.ok, false)
+    assert.equal(againResume.code, 'not_closed')
+    assert.equal(againResume.empty, true)
+    // 恢复后队列照常可用
+    const j = await svc.join({ sessionId: 's1', summary: '恢复后新号' })
+    assert.equal(j.ok, true)
+    assert.equal(j.ticket, 'A001', '空队列停诊/恢复不消耗号码')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, '恢复后新号叫号')
+    env.finish('s1')
+    await waitFor(() => svc.snapshot().totals.total === 0, 2000, '恢复后新号完成')
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('停诊兜底：停诊期间运行号被中断→转入停诊名单保留 autoResume，恢复出诊后重新发号并自动续跑', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {} })
+  const { svc } = makeService(env)
+  try {
+    const g = await svc.join({ sessionId: 's1', summary: '长任务' })
+    assert.equal(g.ok, true)
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, 'A001 叫号')
+    const stopped = await svc.stop()
+    assert.equal(stopped.ok, true)
+    assert.equal(stopped.suspendedCount, 0)
+    assert.equal(stopped.active.ticket, 'A001', '停诊不打断运行中的号')
+    // 停诊期间运行号被限流中断：不能被 checkActive 当成 completed 静默消失
+    env.finish('s1', { kind: 'error', error: { code: 'RATE_LIMIT', message: 'rate limited' } })
+    await sleep(80)
+    let snap = svc.snapshot()
+    assert.equal(snap.totals.active, 0, '中断的运行号应离开 active')
+    assert.equal(snap.totals.suspended, 1, '中断的运行号应转入停诊名单')
+    const parked = snap.rows.find((r) => r.state === 'suspended')
+    assert.equal(parked.ticket, 'A001')
+    assert.equal(parked.sessionId, 's1')
+    assert.equal(svc.getState().clinic.suspended[0].autoResume, true, '应带自动续跑标记')
+    assert.equal(snap.history.filter((h) => h.ticket === 'A001').length, 0, '不应被记为已完成/出错历史')
+    assert.equal(env.calls.filter((c) => c.type === 'prompt' && c.sessionId === 's1').length, 1, '停诊期间不自动续跑、不叫新号')
+    // 恢复出诊：停诊名单里的中断号重新发号并自动续跑
+    const resumed = await svc.resume()
+    assert.equal(resumed.ok, true)
+    assert.equal(resumed.resumed, 1)
+    assert.equal(resumed.assignments[0].from, 'A001')
+    assert.equal(resumed.assignments[0].to, 'A002')
+    await waitFor(() => env.calls.filter((c) => c.type === 'prompt' && c.sessionId === 's1').length >= 2, 2500, '恢复后自动续跑叫号')
+    const prompts = env.calls.filter((c) => c.type === 'prompt' && c.sessionId === 's1')
+    assert.ok(prompts[prompts.length - 1].text.includes('自动续跑'), '续跑提示词应带自动续跑说明')
+    env.finish('s1')
+    await waitFor(() => svc.snapshot().totals.total === 0, 2000, '续跑号完成')
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('停诊兜底：未停诊但停诊名单残留（异常状态）时恢复出诊可自愈，并丢弃缺 sessionId 的坏条目', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {}, s2: {} })
+  const { svc } = makeService(env)
+  try {
+    const state = svc.getState()
+    state.clinic.closed = false
+    state.clinic.suspended = [
+      { ticket: 'A007', line: 'outpatient', sessionId: 's2', summary: '残留号', priority: 'normal', grade: 'high', enqueuedAt: Date.now(), suspendedAt: Date.now() },
+      { ticket: 'A008', line: 'outpatient', summary: '缺 sessionId 的坏条目', priority: 'normal', grade: 'ordinary', enqueuedAt: Date.now(), suspendedAt: Date.now() },
+      { ticket: 'A009', line: 'outpatient', sessionId: 's2', summary: '重复 sessionId', priority: 'normal', grade: 'ordinary', enqueuedAt: Date.now(), suspendedAt: Date.now() },
+    ]
+    const resumed = await svc.resume()
+    assert.equal(resumed.ok, true, '异常残留状态应允许恢复自愈')
+    assert.equal(resumed.recovered, true)
+    assert.equal(resumed.dropped, 2, '缺 sessionId 与重复 sessionId 的条目应被丢弃并计数')
+    assert.equal(resumed.resumed, 1)
+    assert.equal(resumed.assignments[0].sessionId, 's2')
+    assert.equal(resumed.assignments[0].grade, 'high', '保留原档位')
+    const snap = svc.snapshot()
+    assert.equal(snap.clinicClosed, false)
+    assert.equal(snap.totals.suspended, 0)
+    assert.equal(snap.rows.filter((r) => r.sessionId === 's2').length, 1)
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's2'), 2500, '自愈号叫号')
+    env.finish('s2')
+    await waitFor(() => svc.snapshot().totals.total === 0, 2000, '自愈号完成')
+  } finally {
+    svc.dispose()
+  }
+})
+
 // ── 改诊 ────────────────────────────────────────────────────────────────
 await check('改诊：运行中/等待中的号保留档位重新排队，旧号作废且不影响其他号', async () => {
   freshStore()
@@ -3029,6 +3154,408 @@ await check('临时出诊：停诊中拒绝（clinic_closed），数字号自动
     env2.ctx.sessionController.prompt = originalPrompt
   } finally {
     svc2.dispose()
+  }
+})
+
+// ── 单会话出诊控制：暂停出诊 / 恢复出诊 / 继续推进 / 新建会话继续推进 ──────────
+await check('单会话暂停出诊/恢复出诊：等待号保留原号挂起、不叫号，恢复后回原队列位置；可再推进到队首', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {}, s2: {}, s3: {} })
+  const { svc } = makeService(env)
+  try {
+    await svc.join({ sessionId: 's1', summary: '正式任务一' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, 'A001 叫号')
+    const r2 = await svc.join({ sessionId: 's2', summary: '等待二' })
+    const r3 = await svc.join({ sessionId: 's3', summary: '等待三' })
+    assert.equal(r2.ticket, 'A002')
+    assert.equal(r3.ticket, 'A003')
+
+    const held = await svc.hold({ ticket: 'A003' })
+    assert.equal(held.ok, true, JSON.stringify(held))
+    assert.equal(held.state, 'held')
+    assert.equal(held.held, true)
+    assert.equal(held.ticket, 'A003')
+    assert.match(held.message, /保留原号/)
+    const entry = svc.getState().waiting.find((t) => t.sessionId === 's3')
+    assert.equal(entry.ticket, 'A003', '暂停出诊保留原号')
+    assert.equal(entry.held, true)
+    assert.equal(svc.getState().waiting[svc.getState().waiting.length - 1].sessionId, 's3', '挂起号排到本线路最后')
+    let snap = svc.snapshot()
+    assert.equal(snap.totals.held, 1)
+    assert.equal(snap.rows.find((r) => r.ticket === 'A003').state, 'held')
+    assert.match(svc.renderStatus(), /暂停出诊/)
+    const again = await svc.hold({ ticket: 'A003' })
+    assert.equal(again.ok, true)
+    assert.equal(again.already, true)
+    assert.match(again.message, /已经处于暂停出诊/)
+
+    // 挂起期间：A001 完成后只叫 A002，不叫 A003。
+    env.finish('s1')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's2'), 2000, 'A002 叫号')
+    await sleep(200)
+    assert.equal(env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's3'), false, '暂停出诊的号不应被叫号')
+
+    // 恢复出诊：清掉 held，回原队列位置（A002 运行中 + 无其他等待 → 前面还有 1 个，排第 2）。
+    const un = await svc.unhold({ ticket: 'A003' })
+    assert.equal(un.ok, true, JSON.stringify(un))
+    assert.equal(un.state, 'waiting')
+    assert.equal(un.held, false)
+    assert.equal(un.ticket, 'A003')
+    assert.equal(un.position, 2)
+    assert.equal(un.ahead, 1)
+    assert.equal(svc.getState().waiting.find((t) => t.sessionId === 's3').held, undefined)
+    const notHeld = await svc.unhold({ ticket: 'A003' })
+    assert.equal(notHeld.ok, false)
+    assert.equal(notHeld.code, 'not_held')
+
+    // 再挂起后「继续推进」：清掉暂停标记并排到本线路最前，A002 完成后先叫 A003。
+    await svc.hold({ ticket: 'A003' })
+    const adv = await svc.advance({ ticket: 'A003' })
+    assert.equal(adv.ok, true, JSON.stringify(adv))
+    assert.equal(adv.ticket, 'A003')
+    assert.equal(adv.ahead, 1)
+    assert.equal(adv.position, 2)
+    assert.equal(svc.getState().waiting[0].sessionId, 's3', '继续推进把号排到等待队首')
+    assert.equal(svc.snapshot().totals.held, 0)
+    env.finish('s2')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's3'), 2000, 'A003 继续推进叫号')
+    const p3 = env.calls.find((c) => c.type === 'prompt' && c.sessionId === 's3')
+    assert.match(p3.text, /A003/)
+    assert.equal(svc.getState().active.ticket, 'A003')
+    assert.equal(svc.getState().active.sessionId, 's3')
+    env.finish('s3')
+    await waitFor(() => svc.snapshot().totals.total === 0, 2000, '队列清空')
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('单会话暂停出诊：运行中的号不打断本轮，标记本轮后暂停；可撤销标记；本轮结束后转入暂停出诊并保留原号', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {}, s2: {} })
+  const { svc } = makeService(env)
+  try {
+    await svc.join({ sessionId: 's1', summary: '运行一' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, 'A001 叫号')
+    await svc.join({ sessionId: 's2', summary: '等待二' })
+    const promptsBefore = env.calls.filter((c) => c.type === 'prompt').length
+    const holdsBefore = env.calls.filter((c) => c.type === 'cancel').length
+
+    const h = await svc.hold({ ticket: 'A001' })
+    assert.equal(h.ok, true, JSON.stringify(h))
+    assert.equal(h.state, 'running')
+    assert.equal(h.pending, true)
+    assert.equal(h.held, false)
+    assert.equal(svc.getState().active.holdAfterTurn, true)
+    assert.equal(svc.snapshot().rows.find((r) => r.ticket === 'A001').holdAfterTurn, true)
+    assert.equal(env.calls.filter((c) => c.type === 'prompt').length, promptsBefore, '不打断当前回合、不重新叫号')
+    assert.equal(env.calls.filter((c) => c.type === 'cancel').length, holdsBefore, '不取消运行中的回合')
+    const dup = await svc.hold({ ticket: 'A001' })
+    assert.equal(dup.ok, true)
+    assert.equal(dup.already, true)
+    assert.equal(dup.pending, true)
+
+    // 撤销「本轮后暂停」标记：照常运行，本轮完成后正常收尾并叫下一个。
+    const un = await svc.unhold({ ticket: 'A001' })
+    assert.equal(un.ok, true, JSON.stringify(un))
+    assert.equal(un.state, 'running')
+    assert.equal(svc.getState().active.holdAfterTurn, undefined)
+    const notHeld = await svc.unhold({ ticket: 'A001' })
+    assert.equal(notHeld.ok, false)
+    assert.equal(notHeld.code, 'not_held')
+
+    // 重新标记后本轮完成 → 转入 held（保留原号）；空出的坐诊位照常叫下一个号 A002（暂停出诊只作用于这一个号，不是停诊整个队列）。
+    await svc.hold({ ticket: 'A001' })
+    env.finish('s1')
+    await waitFor(() => svc.getState().waiting.some((t) => t.sessionId === 's1' && t.held === true), 2000, 'A001 转入暂停出诊')
+    const parked = svc.getState().waiting.find((t) => t.sessionId === 's1')
+    assert.equal(parked.ticket, 'A001', '保留原号')
+    assert.equal(parked.held, true)
+    assert.equal(svc.getState().history.some((x) => x.sessionId === 's1'), false, '暂停出诊不进 completed 历史')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's2'), 2000, 'A002 叫号')
+    assert.equal(svc.getState().active.sessionId, 's2')
+    // A002 也结束后：只剩暂停出诊的 A001，它不被叫号。
+    env.finish('s2')
+    await waitFor(() => !svc.getState().active && svc.getState().history.some((h) => h.sessionId === 's2'), 2500, 'A002 收尾')
+    const promptsAfter = env.calls.filter((c) => c.type === 'prompt' && c.sessionId === 's1').length
+    assert.ok(!svc.getState().active)
+    await sleep(250)
+    assert.equal(env.calls.filter((c) => c.type === 'prompt' && c.sessionId === 's1').length, promptsAfter, '暂停出诊的号不叫号')
+    assert.equal(svc.getState().waiting.some((t) => t.sessionId === 's1' && t.held === true), true)
+
+    // 恢复出诊后正常叫号。
+    const un2 = await svc.unhold({ ticket: 'A001' })
+    assert.equal(un2.ok, true, JSON.stringify(un2))
+    assert.equal(un2.state, 'waiting')
+    await waitFor(() => env.calls.filter((c) => c.type === 'prompt' && c.sessionId === 's1').length > promptsAfter, 2000, 'A001 恢复后叫号')
+    assert.equal(svc.getState().active.ticket, 'A001')
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('非挂号会话：暂停出诊进 manualPaused 名单（运行中则中止回合）、恢复出诊移出名单；继续推进发同会话续跑提示词', async () => {
+  freshStore()
+  const env = makeEnv({ n1: {}, n2: { running: true } })
+  const { svc } = makeService(env)
+  try {
+    // 暂停出诊：空闲的非挂号会话 → 进名单、不取消任何回合。
+    const h = await svc.hold({ sessionId: 'n1' })
+    assert.equal(h.ok, true, JSON.stringify(h))
+    assert.equal(h.manual, true)
+    assert.equal(h.state, 'paused')
+    assert.equal(h.wasRunning, false)
+    assert.match(h.message, /不会自动续跑/)
+    assert.deepEqual(svc.snapshot().manualPaused.map((p) => p.sessionId), ['n1'])
+    assert.equal(svc.getState().manualPaused.some((p) => p.sessionId === 'n1'), true, 'manualPaused 落盘在 state 里')
+    assert.equal(typeof svc.snapshot().manualPaused[0].pausedAt, 'number')
+    assert.equal(svc.snapshot().rows.some((r) => r.sessionId === 'n1'), false, '非挂号会话不占排队行，由快照 manualPaused 名单单独暴露（面板对非挂号会话显示「出诊」入口）')
+    assert.equal(env.calls.some((c) => c.type === 'cancel'), false)
+
+    // 恢复出诊：移出名单，不立刻发提示词。
+    const un = await svc.unhold({ sessionId: 'n1' })
+    assert.equal(un.ok, true, JSON.stringify(un))
+    assert.equal(un.manual, true)
+    assert.equal(un.state, 'idle')
+    assert.deepEqual(svc.snapshot().manualPaused, [])
+    assert.equal(env.calls.some((c) => c.type === 'prompt'), false, '恢复出诊不立刻投递提示词')
+    const unAgain = await svc.unhold({ sessionId: 'n1' })
+    assert.equal(unAgain.ok, false)
+    assert.equal(unAgain.code, 'not_paused')
+
+    // 继续推进：空闲非挂号会话 → 立刻收到同会话续跑提示词，并从 manualPaused 名单移除。
+    await svc.hold({ sessionId: 'n1' })
+    const adv = await svc.advance({ sessionId: 'n1' })
+    assert.equal(adv.ok, true, JSON.stringify(adv))
+    assert.equal(adv.manual, true)
+    assert.equal(adv.queued, false)
+    const p = env.calls.find((c) => c.type === 'prompt' && c.sessionId === 'n1')
+    assert.ok(p, '非挂号会话继续推进应立刻投递提示词')
+    assert.equal(p.mode, 'queue')
+    assert.match(p.text, /排号叫号 · 继续推进/)
+    assert.match(p.text, /n1/)
+    assert.match(p.requestId, /^queue-advance-/)
+    assert.deepEqual(svc.snapshot().manualPaused, [])
+    // 提示词发出后会话处于运行中：再次继续推进被拒。
+    const running = await svc.advance({ sessionId: 'n1' })
+    assert.equal(running.ok, false)
+    assert.equal(running.code, 'already_running')
+    // 运行中不能再新建会话接替。
+    const blockedNew = await svc.continueNew({ sessionId: 'n1' })
+    assert.equal(blockedNew.ok, false)
+    assert.equal(blockedNew.code, 'already_running')
+
+    // 运行中的非挂号会话被暂停出诊：中止当前回合并进名单。
+    const h2 = await svc.hold({ sessionId: 'n2' })
+    assert.equal(h2.ok, true, JSON.stringify(h2))
+    assert.equal(h2.manual, true)
+    assert.equal(h2.wasRunning, true)
+    assert.match(h2.message, /中止当前回合/)
+    assert.ok(env.calls.some((c) => c.type === 'cancel' && c.sessionId === 'n2'), '运行中应调用 cancel')
+    assert.equal(env.live.get('n2').running, false)
+    assert.ok(svc.snapshot().manualPaused.some((x) => x.sessionId === 'n2'))
+
+    // 不存在的会话：报错。
+    const ghost = await svc.hold({ sessionId: 'ghost' })
+    assert.equal(ghost.ok, false)
+    assert.equal(ghost.code, 'not_found')
+    const noTarget = await svc.hold({})
+    assert.equal(noTarget.ok, false)
+    assert.equal(noTarget.code, 'invalid')
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('新建会话继续推进：同工作区同预设新建；非挂号会话直接投递交接提示词；排队号则新会话入队、源号暂停保留原号', async () => {
+  freshStore()
+  const env = makeEnv({ n1: {}, n2: {}, s1: {}, s2: {} })
+  const { svc } = makeService(env)
+  const created = []
+  let seq = 0
+  // 本用例验证「排队号新建会话」的入队与继承，不触发高等级/优先插队的抢占，故先关掉抢占开关。
+  await svc.updateConfig({ preemptOnPriority: false, preemptOnGreen: false, preemptOnGrade: false })
+  env.ctx.agents.create = async (options) => {
+    seq += 1
+    const id = 'new-' + seq
+    created.push({ id, options })
+    env.live.set(id, { live: true, running: false, queue: [], pendingInput: [] })
+    return { agent: { id } }
+  }
+  env.ctx.sessions = {
+    get: (sid) => {
+      if (sid === 'n1') return { header: { cwd: 'G:/work/proj-alpha', agentPreset: 'preset-a' }, deriveMessages: () => [{ role: 'user', content: '把导出功能做完' }, { role: 'assistant', content: [{ type: 'text', text: '已完成一半，下一步写测试' }] }] }
+      if (sid === 'n2') return { header: {}, deriveMessages: () => [] }
+      if (sid === 's2') return { header: { cwd: 'G:/work/proj-gamma', agentPreset: 'preset-b' }, deriveMessages: () => [{ role: 'user', content: '排队任务二' }] }
+      return undefined
+    },
+  }
+  try {
+    // 1) 非挂号会话：立即创建新会话并投递交接提示词；原会话保持不变。
+    const r1 = await svc.continueNew({ sessionId: 'n1' })
+    assert.equal(r1.ok, true, JSON.stringify(r1))
+    assert.equal(r1.queued, false)
+    assert.equal(r1.newSessionId, 'new-1')
+    assert.equal(r1.fromSessionId, 'n1')
+    assert.equal(created.length, 1)
+    assert.equal(created[0].options.meta.cwd, 'G:/work/proj-alpha', '必须在原会话同一工作区新建')
+    assert.equal(created[0].options.meta.agentPreset, 'preset-a', '沿用原会话预设')
+    const p1 = env.calls.find((c) => c.type === 'prompt' && c.sessionId === 'new-1')
+    assert.ok(p1, '非挂号会话的新会话应立即收到交接提示词')
+    assert.equal(p1.mode, 'queue')
+    assert.match(p1.text, /排号叫号 · 新建会话继续推进/)
+    assert.match(p1.text, /n1/)
+    assert.match(p1.text, /把导出功能做完/)
+    assert.match(p1.text, /已完成一半，下一步写测试/)
+    assert.match(p1.requestId, /^queue-continue-/)
+    assert.deepEqual(svc.snapshot().manualPaused, [], '原非挂号会话保持不变')
+    assert.equal(svc.snapshot().rows.some((r) => r.sessionId === 'new-1'), false, '非挂号会话的新会话不入队')
+    // new-1 是被直接拉起来跑的非挂号会话：按既有「外部门控」规则，它跑着时队列先不叫新号；先让它结束。
+    env.finish('new-1')
+    await waitFor(() => env.live.get('new-1')?.running === false, 1000, 'new-1 结束')
+    await sleep(300)
+
+    // 2) 排队等待号：新会话按原线路/档位/优先级挂到队尾，源号自动暂停出诊（保留原号），不立刻提示新会话。
+    await svc.join({ sessionId: 's1', summary: '正式任务一' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, 'A001 叫号')
+    const j2 = await svc.join({ sessionId: 's2', summary: '排队任务二', priority: 'priority', grade: 'high' })
+    assert.equal(j2.ticket, 'A002')
+    const promptsBefore = env.calls.filter((c) => c.type === 'prompt').length
+    const r2 = await svc.continueNew({ ticket: 'A002' })
+    assert.equal(r2.ok, true, JSON.stringify(r2))
+    assert.equal(r2.queued, true)
+    assert.equal(r2.newSessionId, 'new-2')
+    assert.equal(r2.oldTicket, 'A002')
+    assert.equal(r2.sourceHeld, true)
+    assert.equal(r2.ticket, 'A003')
+    assert.equal(r2.line, 'outpatient')
+    assert.equal(r2.lineName, '门诊')
+    assert.equal(r2.position, 2, '新会话排在运行中的 A001 之后')
+    assert.equal(created[1].options.meta.cwd, 'G:/work/proj-gamma')
+    assert.equal(created[1].options.meta.agentPreset, 'preset-b')
+    const state = svc.getState()
+    const source = state.waiting.find((t) => t.sessionId === 's2')
+    assert.equal(source.held, true, '源号自动暂停出诊')
+    assert.equal(source.ticket, 'A002', '源号保留原号')
+    const ne = state.waiting.find((t) => t.sessionId === 'new-2')
+    assert.equal(ne.ticket, 'A003')
+    assert.equal(ne.priority, 'priority', '继承优先级')
+    assert.equal(ne.grade, 'high', '继承级别')
+    assert.equal(ne.continuation.fromSessionId, 's2')
+    assert.match(ne.continuation.task, /排队任务二/)
+    assert.equal(env.calls.filter((c) => c.type === 'prompt').length, promptsBefore, '排队会话的新会话不立刻投递提示词')
+    assert.equal(svc.snapshot().totals.held, 1)
+    // 新会话 ID 可从状态里找到。
+    assert.ok(svc._internals.isManagedSession('new-2'))
+
+    // 3) 原会话正在运行：拒绝新建。
+    const running = await svc.continueNew({ sessionId: 's1' })
+    assert.equal(running.ok, false)
+    assert.equal(running.code, 'already_running')
+    const ghost = await svc.continueNew({ sessionId: 'ghost' })
+    assert.equal(ghost.ok, false)
+    assert.equal(ghost.code, 'not_found')
+
+    // 4) 新会话创建失败：返回 create_failed，源队列保持不变。
+    env.ctx.agents.create = async () => { throw new Error('磁盘已满') }
+    const waitingBefore = JSON.stringify(svc.getState().waiting.map((t) => [t.ticket, t.sessionId, t.held === true]))
+    const failed = await svc.continueNew({ ticket: 'A003' })
+    assert.equal(failed.ok, false)
+    assert.equal(failed.code, 'create_failed')
+    assert.match(failed.message, /磁盘已满/)
+    assert.equal(JSON.stringify(svc.getState().waiting.map((t) => [t.ticket, t.sessionId, t.held === true])), waitingBefore, '创建失败不得改动源队列')
+
+    // 5) 同一工作区（无 cwd）也能新建：不传 cwd 字段，不报错。
+    env.ctx.agents.create = async (options) => {
+      created.push({ id: 'new-3', options })
+      env.live.set('new-3', { live: true, running: false, queue: [], pendingInput: [] })
+      return { agent: { id: 'new-3' } }
+    }
+    const r3 = await svc.continueNew({ sessionId: 'n2' })
+    assert.equal(r3.ok, true, JSON.stringify(r3))
+    assert.equal(r3.newSessionId, 'new-3')
+    assert.equal(Object.prototype.hasOwnProperty.call(created[created.length - 1].options.meta, 'cwd'), false)
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('Web API 与工具：hold/unhold/advance/continue-new 路由、四个工具注册、错误请求处理', async () => {
+  freshStore()
+  const env = makeEnv({})
+  const tools = []
+  let route = null
+  env.ctx.effect = (fn) => {
+    try {
+      const dispose = fn()
+      return typeof dispose === 'function' ? dispose : () => {}
+    } catch {
+      return () => {}
+    }
+  }
+  env.ctx.tools = { register: (tool) => { tools.push(tool); return () => {} } }
+  env.ctx.webServer = { register: (r) => { route = r; return () => {} } }
+  const indexMod = await load('lib/index.js')
+  const svc = indexMod.apply(env.ctx, {})
+  const API = indexMod.API_PREFIX
+  const call = async (method, sub, body, raw = false) => {
+    let status = 0
+    let text = ''
+    const req = {
+      method,
+      url: API + sub,
+      async *[Symbol.asyncIterator]() {
+        if (body !== undefined) yield Buffer.from(raw ? body : JSON.stringify(body))
+      },
+    }
+    const res = {
+      writeHead(code) { status = code },
+      end(chunk) { text = String(chunk ?? '') },
+    }
+    await route.handler(req, res)
+    let json = null
+    try { json = JSON.parse(text) } catch { /* 保留 text 供断言 */ }
+    return { status, text, json }
+  }
+  try {
+    for (const name of ['queue_hold', 'queue_unhold', 'queue_advance', 'queue_continue_new']) {
+      assert.ok(tools.some((t) => t.name === name), '应注册 ' + name + ' 工具')
+    }
+    const holdTool = tools.find((t) => t.name === 'queue_hold')
+    const unholdTool = tools.find((t) => t.name === 'queue_unhold')
+    const advTool = tools.find((t) => t.name === 'queue_advance')
+    const newTool = tools.find((t) => t.name === 'queue_continue_new')
+    assert.match(await holdTool.execute({}, null), /暂停出诊失败：请提供 ticket、session_id，或在本会话里调用/)
+    assert.match(await unholdTool.execute({}, null), /恢复出诊失败/)
+    assert.match(await advTool.execute({}, null), /继续推进失败/)
+    assert.match(await newTool.execute({}, null), /新建会话继续推进失败/)
+    assert.match(await holdTool.execute({ ticket: 'A999' }), /暂停出诊失败/)
+    assert.match(await advTool.execute({ sessionId: 'ghost' }), /继续推进失败/)
+    assert.match(await newTool.execute({ sessionId: 'ghost' }), /新建会话继续推进失败/)
+    // 默认当前会话（exec.agent.id）：不存在的会话给出 not_found 文案。
+    assert.match(await holdTool.execute({}, { agent: { id: 'ghost' } }), /暂停出诊失败/)
+
+    for (const sub of ['/hold', '/unhold', '/advance', '/continue-new']) {
+      const badJson = await call('POST', sub, '{bad', true)
+      assert.equal(badJson.status, 400, sub + ' 坏 JSON 应 400')
+      assert.equal(badJson.json.ok, false)
+      const badBody = await call('POST', sub, [])
+      assert.equal(badBody.status, 400, sub + ' 非对象请求体应 400')
+      const missing = await call('POST', sub, {})
+      assert.equal(missing.status, 200, sub + ' 缺目标应 200 + ok:false')
+      assert.equal(missing.json.ok, false)
+      assert.equal(missing.json.code, 'invalid')
+      assert.ok(String(missing.json.error).length > 0)
+    }
+    const notFound = await call('POST', '/hold', { ticket: 'A999' })
+    assert.equal(notFound.json.ok, false)
+    assert.equal(notFound.json.code, 'not_found')
+    const advGhost = await call('POST', '/advance', { sessionId: 'ghost' })
+    assert.equal(advGhost.json.code, 'not_found')
+    const newGhost = await call('POST', '/continue-new', { sessionId: 'ghost' })
+    assert.equal(newGhost.json.code, 'not_found')
+  } finally {
+    svc.dispose()
   }
 })
 

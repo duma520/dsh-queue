@@ -1,6 +1,6 @@
 {
   "name": "@duma520/dsh-queue",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "排号叫号：给 DSH 会话排队取号（A001…），同一队列串行执行，到号自动叫号启动；支持九档优先级（急诊/插队/挂号 × 特级/高级/普通）、进入挂号系统一律无人值守自动回答、自动续跑（中断/出错自动重新挂号继续）、重新挂号、暂挂恢复、即将到号提醒与“排号叫号”IM 推送。",
   "private": true,
   "type": "module",
@@ -18,7 +18,7 @@
     "node": "^22.19.0 || >=24.0.0"
   },
   "scripts": {
-    "typecheck": "node --check lib/index.js && node --check lib/service.js && node --check lib/model.js && node --check lib/notify.js && node --check lib/paths.js && node --check lib/recovery.js && node --check lib/unattended.js",
+    "typecheck": "node --check lib/index.js && node --check lib/service.js && node --check lib/model.js && node --check lib/notify.js && node --check lib/paths.js && node --check lib/recovery.js && node --check lib/unattended.js && node --check lib/duration.js",
     "test": "node scaffold/test_queue.mjs"
   },
   "exports": {
