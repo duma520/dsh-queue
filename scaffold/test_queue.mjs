@@ -2473,6 +2473,64 @@ await check('超窗续跑协同：排号会话留给排号处理，非排号会�
   }
 })
 
+await check('超窗续跑协同：非排号会话的 429/RATE_LIMIT 也委托 handleRecovery，排号不再抢着挂队尾', async () => {
+  freshStore()
+  const env = makeEnv({ q: {}, loose3: {}, loose4: {} })
+  const calls = []
+  const hookKey = Symbol.for('duma520.dshOverflowResume')
+  let take = true
+  globalThis[hookKey] = {
+    handleRecovery: (sid, reason, opts) => {
+      calls.push({ sid, reason, opts })
+      return take
+    },
+    handleOverflow: () => { throw new Error('新版钩子应走 handleRecovery，不应回退 handleOverflow') },
+    cooldownWaitMs: () => 60,
+  }
+  const { svc } = makeService(env)
+  const rateReason = {
+    kind: 'error',
+    error: { code: 'RATE_LIMIT', status: 429, providerRetryAfterMs: 259000, message: '429: {"type":"soft_rate","code":"soft_rate"}' },
+  }
+  try {
+    // 排号中的（正在运行）会话：仍由排号自己按排队顺序恢复，不委托。
+    await svc.join({ sessionId: 'q', summary: '排号中的任务' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 'q'), 2000, 'q 叫号')
+    assert.equal(svc.getState().active?.sessionId, 'q')
+    env.startTurn('q')
+    env.finish('q', rateReason)
+    assert.equal(calls.length, 0, '排号中的会话不应被委托给 overflow-resume')
+    await waitFor(() => svc.getState().active?.sessionId === 'q' && svc.getState().active?.ticket === 'A002', 3000, '排号中的 q 按排号逻辑重新挂号')
+    assert.ok(svc.getState().history.some((h) => h.ticket === 'A001' && h.outcome === 'error'), 'A001 应记 error')
+    const attemptsBeforeLoose = Array.from(svc._internals.autoAttempts.values()).reduce((sum, item) => sum + (item?.count ?? 0), 0)
+
+    // 非排号会话遇到 429：交给 overflow-resume 原地续跑，排号不再生成等待票、不占续跑次数。
+    svc._internals.autoRecoverOnTurnEnd('loose3', rateReason)
+    assert.equal(calls.length, 1, '非排号会话的 429 应委托给 handleRecovery')
+    assert.equal(calls[0].sid, 'loose3')
+    assert.equal(calls[0].reason, rateReason)
+    assert.deepEqual(calls[0].opts, { topLevel: true, fromQueue: true })
+    assert.equal(svc.getState().waiting.some((t) => t.sessionId === 'loose3'), false, '委托成功后不得再挂等待票')
+    assert.notEqual(svc.getState().active?.sessionId, 'loose3', '委托成功后排号不得接管为运行号')
+    const attemptsAfterLoose = Array.from(svc._internals.autoAttempts.values()).reduce((sum, item) => sum + (item?.count ?? 0), 0)
+    assert.equal(attemptsAfterLoose, attemptsBeforeLoose, '委托成功不占排号的续跑次数')
+    await sleep(150)
+    assert.equal(svc.getState().waiting.some((t) => t.sessionId === 'loose3'), false, '排号不应再为已委托会话安排 auto-enroll')
+    assert.notEqual(svc.getState().active?.sessionId, 'loose3')
+
+    // 钩子明确不接管（返回 false）：回退排号原逻辑，冷却到点后自动挂回队尾。
+    take = false
+    svc._internals.autoRecoverOnTurnEnd('loose4', rateReason)
+    assert.equal(calls.length, 2)
+    await waitFor(() => svc.getState().waiting.some((t) => t.sessionId === 'loose4'), 3000, 'hook 不接管时排号回退挂队')
+  } finally {
+    if (globalThis[hookKey] && globalThis[hookKey].plugin !== '@duma520/dsh-queue') {
+      try { delete globalThis[hookKey] } catch { /* ignore */ }
+    }
+    svc.dispose()
+  }
+})
+
 // ── 改号（只重排等待号码与队列顺序）──────────────────────────────────────
 function seedRenumberQueue(mutator = null) {
   freshStore()
@@ -2764,8 +2822,213 @@ await check('Web API：快捷操作路由已注册（停诊/恢复出诊/改诊/
     assert.equal(wrongLine.status, 200)
     assert.equal(wrongLine.json.ok, false)
     assert.ok(String(wrongLine.json.error).includes('住院'))
+
+    // 临时出诊：工具注册、路由校验与未找到号的返回
+    assert.ok(tools.some((t) => t.name === 'queue_temp_call'), '应注册 queue_temp_call 工具')
+    const tempTool = tools.find((t) => t.name === 'queue_temp_call')
+    const tempToolText = await tempTool.execute({ ticket: 'A999' })
+    assert.match(tempToolText, /临时出诊失败/)
+    const tempBadJson = await call('POST', '/temp-call', '{bad', true)
+    assert.equal(tempBadJson.status, 400)
+    assert.equal(tempBadJson.json.ok, false)
+    const tempBadBody = await call('POST', '/temp-call', [])
+    assert.equal(tempBadBody.status, 400)
+    const tempNoTarget = await call('POST', '/temp-call', {})
+    assert.equal(tempNoTarget.status, 200)
+    assert.equal(tempNoTarget.json.ok, false)
+    assert.equal(tempNoTarget.json.code, 'invalid')
+    const tempMissing = await call('POST', '/temp-call', { ticket: 'A999' })
+    assert.equal(tempMissing.status, 200)
+    assert.equal(tempMissing.json.ok, false)
+    assert.equal(tempMissing.json.code, 'not_found')
+    assert.ok(String(tempMissing.json.error).length > 0)
   } finally {
     svc.dispose()
+  }
+})
+
+// ── 临时出诊 ────────────────────────────────────────────────────────────
+await check('模型：临时出诊号不占坐诊位，normalizeState 保留 tempDoctor，等待号不被推后', async () => {
+  const s = model.createState()
+  model.addTicket(s, { sessionId: 's1', summary: '正式一' })
+  model.addTicket(s, { sessionId: 's2', summary: '等待二' })
+  model.addTicket(s, { sessionId: 's3', summary: '临时三' })
+  model.takeNextAsActive(s, Date.now(), 'outpatient')
+  const taken = model.takeWaitingAsTempActive(s, { ticket: 'A003' })
+  assert.equal(taken.ok, true)
+  assert.equal(taken.active.tempDoctor, true)
+  assert.equal(taken.index, 1)
+  const snap = model.snapshot(s, Date.now(), { doctorCount: 1 })
+  assert.equal(snap.doctors.limit, 1)
+  assert.equal(snap.doctors.running, 1, '正式坐诊位只统计非临时号')
+  assert.equal(snap.doctors.temp, 1)
+  assert.equal(snap.totals.active, 2)
+  assert.equal(snap.totals.temp, 1)
+  const row3 = snap.rows.find((r) => r.ticket === 'A003')
+  assert.equal(row3.tempDoctor, true)
+  assert.equal(row3.slotPosition, null)
+  const row2 = snap.rows.find((r) => r.ticket === 'A002')
+  assert.equal(row2.ahead, 1, '临时出诊不把等待号往后推')
+  assert.equal(row2.position, 2)
+  assert.equal(model.aheadCount(s, 'A002'), 1)
+  const restored = model.normalizeState(JSON.parse(JSON.stringify(s)))
+  assert.equal(restored.actives.find((a) => a.ticket === 'A003').tempDoctor, true, '重启后保留 tempDoctor')
+
+  // 派发失败回滚：原位置恢复
+  const s2 = model.createState()
+  model.addTicket(s2, { sessionId: 'x1' })
+  model.addTicket(s2, { sessionId: 'x2' })
+  model.addTicket(s2, { sessionId: 'x3' })
+  const t2 = model.takeWaitingAsTempActive(s2, { ticket: 'A002' })
+  assert.equal(t2.ok, true)
+  assert.deepEqual(s2.waiting.map((t) => t.ticket), ['A001', 'A003'])
+  model.restoreTempActive(s2, { active: t2.active, original: t2.original, index: t2.index })
+  assert.deepEqual(s2.waiting.map((t) => t.ticket), ['A001', 'A002', 'A003'])
+  assert.equal(s2.actives.length, 0)
+})
+
+await check('临时出诊：正式号运行中可临时派医生处理靠后的等待号；不占坐诊位、完成即结束不补位、原队列不变', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {}, s2: {}, s3: {}, s4: {} })
+  const { svc, notes } = makeService(env)
+  try {
+    const r1 = await svc.join({ sessionId: 's1', summary: '正式任务一' })
+    assert.equal(r1.ticket, 'A001')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, 'A001 叫号')
+    const r2 = await svc.join({ sessionId: 's2', summary: '等待二' })
+    const r3 = await svc.join({ sessionId: 's3', summary: '等待三' })
+    const r4 = await svc.join({ sessionId: 's4', summary: '临时任务四' })
+    assert.equal(r2.ticket, 'A002')
+    assert.equal(r3.ticket, 'A003')
+    assert.equal(r4.ticket, 'A004')
+    let snap = svc.snapshot()
+    assert.equal(snap.doctors.limit, 1)
+    assert.equal(snap.doctors.running, 1)
+
+    // 运行中的号不能（也不需要）临时出诊
+    const busy = await svc.tempCall({ ticket: 'A001' })
+    assert.equal(busy.ok, false)
+    assert.equal(busy.code, 'already_running')
+    // 暂挂不参与；此时没有暂挂号，验证不存在的号
+    const nf = await svc.tempCall({ ticket: 'A999' })
+    assert.equal(nf.ok, false)
+    assert.equal(nf.code, 'not_found')
+    const empty = await svc.tempCall({})
+    assert.equal(empty.ok, false)
+    assert.equal(empty.code, 'invalid')
+    assert.equal(svc.getConfig().doctorCount, 1)
+
+    // 临时出诊靠后的 A004：与运行中的 A001 同时在跑
+    const temp = await svc.tempCall({ ticket: 'A004' })
+    assert.equal(temp.ok, true)
+    assert.equal(temp.ticket, 'A004')
+    assert.equal(temp.tempDoctor, true)
+    assert.equal(temp.doctors.running, 1, '正式坐诊位仍只算 1 个')
+    assert.equal(temp.doctors.limit, 1)
+    assert.match(temp.message, /临时出诊/)
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's4' && /临时出诊/.test(c.text)), 2000, 'A004 临时出诊派发')
+    const p4 = env.calls.find((c) => c.type === 'prompt' && c.sessionId === 's4')
+    assert.equal(p4.mode, 'queue')
+    assert.match(p4.text, /A004/)
+    assert.match(p4.text, /临时任务四/)
+    assert.match(p4.text, /不占原来的坐诊位/)
+    assert.match(p4.requestId, /^queue-temp-/)
+
+    snap = svc.snapshot()
+    assert.equal(snap.doctors.running, 1, '临时出诊不占坐诊位')
+    assert.equal(snap.doctors.temp, 1)
+    assert.equal(snap.doctors.limit, 1)
+    assert.equal(snap.totals.active, 2)
+    assert.equal(snap.totals.temp, 1)
+    const row4 = snap.rows.find((r) => r.ticket === 'A004')
+    assert.equal(row4.state, 'running')
+    assert.equal(row4.tempDoctor, true)
+    assert.equal(row4.slotPosition, null)
+    assert.deepEqual(svc.getState().waiting.map((t) => t.ticket), ['A002', 'A003'], '其余等待号顺序不变')
+    assert.equal(svc.getConfig().doctorCount, 1, 'doctorCount 不变')
+    assert.match(svc.renderStatus(), /临时出诊/)
+    assert.match(svc.renderStatus(), /不占坐诊位/)
+    // 已在运行的号再点临时出诊应拒绝
+    const again = await svc.tempCall({ ticket: 'A004' })
+    assert.equal(again.ok, false)
+    assert.equal(again.code, 'already_running')
+
+    // 临时号完成：入历史结束、不补位、不叫新号
+    env.finish('s4')
+    await waitFor(() => svc.getState().history.some((h) => h.ticket === 'A004'), 2000, 'A004 完成入历史')
+    const h4 = svc.getState().history.find((h) => h.ticket === 'A004')
+    assert.equal(h4.outcome, 'completed')
+    assert.equal(h4.tempDoctor, true)
+    snap = svc.snapshot()
+    assert.equal(snap.doctors.running, 1)
+    assert.equal(snap.doctors.temp, 0)
+    assert.equal(snap.totals.active, 1)
+    assert.ok(!env.calls.some((c) => c.type === 'prompt' && (c.sessionId === 's2' || c.sessionId === 's3')), '临时号完成不补位、不叫新号')
+
+    // 正式号 A001 完成 → 仍按原序列叫 A002，再 A003；坐诊位始终 1
+    env.finish('s1')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's2'), 2000, 'A002 叫号')
+    assert.match(env.calls.find((c) => c.type === 'prompt' && c.sessionId === 's2').text, /A002/)
+    snap = svc.snapshot()
+    assert.equal(snap.doctors.running, 1)
+    assert.equal(snap.doctors.temp, 0)
+    assert.equal(snap.totals.active, 1)
+    env.finish('s2')
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's3'), 2000, 'A003 叫号')
+    snap = svc.snapshot()
+    assert.equal(snap.doctors.limit, 1, '临时出诊没有新增坐诊医生')
+    assert.equal(snap.doctors.running, 1)
+    assert.equal(snap.doctors.temp, 0)
+    assert.ok(!env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's4' && !/临时出诊/.test(c.text)), 'A004 未被正式叫号')
+  } finally {
+    svc.dispose()
+  }
+})
+
+await check('临时出诊：停诊中拒绝（clinic_closed），数字号自动认线路，派发失败回滚到原位置', async () => {
+  freshStore()
+  const env = makeEnv({ s1: {}, s2: {}, s3: {} })
+  const { svc } = makeService(env)
+  try {
+    await svc.join({ sessionId: 's1', summary: '一' })
+    await waitFor(() => env.calls.some((c) => c.type === 'prompt' && c.sessionId === 's1'), 2000, 'A001')
+    await svc.join({ sessionId: 's2', summary: '二' })
+    await svc.join({ sessionId: 's3', summary: '三' })
+    // 停诊中拒绝
+    const stopped = await svc.stop()
+    assert.equal(stopped.ok, true)
+    const closed = await svc.tempCall({ ticket: 'A002' })
+    assert.equal(closed.ok, false)
+    assert.equal(closed.code, 'clinic_closed')
+    await svc.resume()
+  } finally {
+    svc.dispose()
+  }
+
+  // 派发失败回滚：prompt 永久性错误
+  freshStore()
+  const env2 = makeEnv({ x1: {}, x2: {}, x3: {} })
+  const { svc: svc2 } = makeService(env2)
+  try {
+    await svc2.join({ sessionId: 'x1', summary: '正式' })
+    await waitFor(() => env2.calls.some((c) => c.type === 'prompt' && c.sessionId === 'x1'), 2000, 'x1 叫号')
+    await svc2.join({ sessionId: 'x2', summary: '等二' })
+    await svc2.join({ sessionId: 'x3', summary: '等三' })
+    const originalPrompt = env2.ctx.sessionController.prompt
+    env2.ctx.sessionController.prompt = async () => { throw new Error('session not found: x3') }
+    const failed = await svc2.tempCall({ ticket: '3' })
+    assert.equal(failed.ok, false)
+    assert.equal(failed.code, 'dispatch_failed')
+    assert.match(failed.message, /A003/)
+    assert.match(failed.message, /放回原队列位置/)
+    assert.deepEqual(svc2.getState().waiting.map((t) => t.ticket), ['A002', 'A003'], '失败后回到原来的等待位置')
+    const snap = svc2.snapshot()
+    assert.equal(snap.doctors.temp, 0)
+    assert.equal(snap.doctors.running, 1)
+    assert.ok(!snap.rows.some((r) => r.ticket === 'A003' && r.state === 'running'), '失败的临时号不应留在运行中')
+    env2.ctx.sessionController.prompt = originalPrompt
+  } finally {
+    svc2.dispose()
   }
 })
 
