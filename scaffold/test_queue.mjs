@@ -2867,9 +2867,11 @@ await check('Web API：快捷操作路由已注册（停诊/恢复出诊/改诊/
   const env = makeEnv({})
   const tools = []
   let route = null
+  const disposers = []
   env.ctx.effect = (fn) => {
     try {
       const dispose = fn()
+      if (typeof dispose === 'function') disposers.push(dispose)
       return typeof dispose === 'function' ? dispose : () => {}
     } catch {
       return () => {}
@@ -2878,7 +2880,7 @@ await check('Web API：快捷操作路由已注册（停诊/恢复出诊/改诊/
   env.ctx.tools = { register: (tool) => { tools.push(tool); return () => {} } }
   env.ctx.webServer = { register: (r) => { route = r; return () => {} } }
   const indexMod = await load('lib/index.js')
-  const svc = indexMod.apply(env.ctx, {})
+  indexMod.apply(env.ctx, {})
   const API = indexMod.API_PREFIX
   assert.ok(route && route.kind === 'prefix' && route.path === API, 'webServer prefix 路由应已注册')
   const call = async (method, sub, body, raw = false) => {
@@ -2968,7 +2970,9 @@ await check('Web API：快捷操作路由已注册（停诊/恢复出诊/改诊/
     assert.equal(tempMissing.json.code, 'not_found')
     assert.ok(String(tempMissing.json.error).length > 0)
   } finally {
-    svc.dispose()
+    for (const d of disposers) {
+      try { d() } catch { /* 释放失败不影响断言 */ }
+    }
   }
 })
 
@@ -3485,9 +3489,11 @@ await check('Web API 与工具：hold/unhold/advance/continue-new 路由、四�
   const env = makeEnv({})
   const tools = []
   let route = null
+  const disposers = []
   env.ctx.effect = (fn) => {
     try {
       const dispose = fn()
+      if (typeof dispose === 'function') disposers.push(dispose)
       return typeof dispose === 'function' ? dispose : () => {}
     } catch {
       return () => {}
@@ -3496,7 +3502,7 @@ await check('Web API 与工具：hold/unhold/advance/continue-new 路由、四�
   env.ctx.tools = { register: (tool) => { tools.push(tool); return () => {} } }
   env.ctx.webServer = { register: (r) => { route = r; return () => {} } }
   const indexMod = await load('lib/index.js')
-  const svc = indexMod.apply(env.ctx, {})
+  indexMod.apply(env.ctx, {})
   const API = indexMod.API_PREFIX
   const call = async (method, sub, body, raw = false) => {
     let status = 0
@@ -3555,7 +3561,9 @@ await check('Web API 与工具：hold/unhold/advance/continue-new 路由、四�
     const newGhost = await call('POST', '/continue-new', { sessionId: 'ghost' })
     assert.equal(newGhost.json.code, 'not_found')
   } finally {
-    svc.dispose()
+    for (const d of disposers) {
+      try { d() } catch { /* 释放失败不影响断言 */ }
+    }
   }
 })
 
